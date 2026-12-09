@@ -11,7 +11,7 @@ export interface ReadConfig {
 }
 
 function notePath(value: unknown): value is string {
-  return typeof value === 'string' && /\.md$/i.test(value) && !/[\\:\x00-\x1f\x7f]/.test(value)
+  return typeof value === 'string' && value.isWellFormed() && /\.md$/i.test(value) && !/[\\:\x00-\x1f\x7f]/.test(value)
     && value.split('/').every(part => part !== '' && !part.startsWith('.'));
 }
 

@@ -10,7 +10,7 @@ import { createApp } from '../dist/app.js';
 
 const branch = 'vault-notes';
 const museToken = 'local-acceptance-test-token-not-a-secret';
-const livePath = 'Notes/Live.md';
+const livePath = 'Notes/共有🚲.md';
 const largePath = 'Notes/Large.md';
 const invisiblePath = 'Notes/Private.md';
 const missingPath = 'Notes/Missing.md';

@@ -47,10 +47,6 @@ export function createApp(config: ReadConfig) {
       return;
     }
     const { path, offset, limit, commit } = req.query;
-    if (!notePath(path) || !allowed.has(path)) {
-      res.status(404).json({ error: 'not_found' });
-      return;
-    }
     let range;
     if (offset !== undefined || limit !== undefined || commit !== undefined) {
       const start = unsigned(offset), length = unsigned(limit);
@@ -61,6 +57,10 @@ export function createApp(config: ReadConfig) {
         return;
       }
       range = { offset: start, limit: length, commit: validCommit ? commit : undefined };
+    }
+    if (!notePath(path) || !allowed.has(path)) {
+      res.status(404).json({ error: 'not_found' });
+      return;
     }
     try {
       const { bytes, commit, totalBytes } = await read(path, range);

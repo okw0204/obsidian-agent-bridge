@@ -16,16 +16,27 @@ export class NoteReadError extends Error {
 export function gitNotes(cwd: string, branch: string) {
   const git = async (...args: string[]) => (await exec('git', args, { cwd, env, timeout: 15_000 })).stdout.trim();
   const source = `refs/heads/${branch}`;
-  let tail: Promise<unknown> = Promise.resolve();
+  let active: Promise<string> | undefined;
+  let queued: Promise<string> | undefined;
 
-  function latest() {
-    const fetched = tail.then(async () => {
+  function fetchLatest() {
+    const fetched = (async () => {
       await git('check-ref-format', source);
       await git('fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', 'origin', `+${source}:${ref}`);
       return git('rev-parse', '--verify', `${ref}^{commit}`);
-    });
-    tail = fetched.catch(() => {});
+    })().finally(() => { active = undefined; });
+    active = fetched;
     return fetched;
+  }
+
+  function latest() {
+    if (queued) return queued;
+    if (!active) return fetchLatest();
+    // A fetch already in progress may have observed the branch before this read began.
+    return queued = active.catch(() => {}).then(() => {
+      queued = undefined;
+      return fetchLatest();
+    });
   }
 
   async function blobRange(oid: string, offset: number, length: number) {
@@ -55,10 +66,10 @@ export function gitNotes(cwd: string, branch: string) {
   return async (path: string, range?: { offset: number; limit: number; commit?: string }) => {
     try {
       const commit = await latest();
+      if (range?.commit !== undefined && range.commit !== commit) throw new NoteReadError(409);
       const entry = await git('--literal-pathspecs', 'ls-tree', '--full-tree', commit, '--', path);
       const oid = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(entry)?.[1];
       if (!oid) throw new NoteReadError(404);
-      if (range?.commit !== undefined && range.commit !== commit) throw new NoteReadError(409);
       const totalBytes = Number(await git('cat-file', '-s', oid));
       if (!Number.isSafeInteger(totalBytes) || totalBytes < 0) throw new NoteReadError(503);
       if (!range && totalBytes > MAX_READ_BYTES) throw new NoteReadError(413, totalBytes);

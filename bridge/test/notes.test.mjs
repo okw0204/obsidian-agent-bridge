@@ -51,7 +51,7 @@ async function fixture(t) {
   await writeFile(join(work, livePath), initialText);
   await writeFile(join(work, largePath), largeNote);
   await writeFile(join(work, invisiblePath), '# Not available to Muse\n');
-  await symlink('Live.md', join(work, symlinkPath));
+  await symlink('Private.md', join(work, symlinkPath));
   const initialCommit = commitWork('Publish initial notes');
   // Only the configured branch advances, not the remote's default branch.
   git(work, 'push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`, 'HEAD:refs/heads/main');
@@ -78,8 +78,9 @@ async function fixture(t) {
         body: response.ok ? await response.json() : await response.text(),
       };
     },
-    async publish(text) {
-      await writeFile(join(work, livePath), text);
+    async publish(path, text) {
+      if (text === undefined) await rm(join(work, path));
+      else await writeFile(join(work, path), text);
       const commit = commitWork('Update shared note');
       git(work, 'push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`);
       return commit;
@@ -99,9 +100,12 @@ test('Muse must authenticate and reads the current commit of the configured bran
   assert.deepEqual(await getNote(livePath), fullNote(initialCommit, initialText));
 
   const updatedText = '# 更新済み\n\nNew content.\n';
-  const updatedCommit = await publish(updatedText);
+  const updatedCommit = await publish(livePath, updatedText);
   assert.deepEqual(await getNote(livePath), fullNote(updatedCommit, updatedText));
 
+  assert.deepEqual(await Promise.all([getNote(livePath), getNote(livePath)]), [
+    fullNote(updatedCommit, updatedText), fullNote(updatedCommit, updatedText),
+  ]);
   await disconnectRemote();
   assert.equal((await getNote(livePath)).status, 503);
 });
@@ -112,6 +116,10 @@ test('Muse cannot distinguish an invisible note, a missing note, or an allowed s
   assert.equal(invisible.status, 404);
   assert.deepEqual(await getNote(missingPath), invisible);
   assert.deepEqual(await getNote(symlinkPath), invisible);
+  assert.deepEqual(
+    await getNote(invisiblePath, { range: { offset: -1, limit: 1 } }),
+    await getNote(missingPath, { range: { offset: -1, limit: 1 } }),
+  );
 });
 
 test('Muse can read byte ranges of a note too large to read whole', async t => {
@@ -144,8 +152,9 @@ test('Muse can read byte ranges of a note too large to read whole', async t => {
     status: 200,
     body: { ...meta, offset: totalBytes, data: '' },
   });
-  await publish('# Different shared revision\n');
+  await publish(largePath);
   assert.deepEqual(await getNote(largePath, { range: { offset, limit, commit } }), {
     status: 409, body: '{"error":"revision_changed"}',
   });
+  assert.equal((await getNote(largePath)).status, 404);
 });

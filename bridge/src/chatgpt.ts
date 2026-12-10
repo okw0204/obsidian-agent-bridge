@@ -41,6 +41,14 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
     responseTypes: ['code'],
     scopes: [],
     pkce: { required: () => true },
+    extraClientMetadata: {
+      properties: ['redirect_uris'],
+      validator(_ctx, _key, uris) {
+        if (!Array.isArray(uris) || uris.length !== 1 || uris[0] !== config.redirectUri) {
+          throw new errors.InvalidClientMetadata('Only the configured redirect URI is permitted');
+        }
+      },
+    },
     issueRefreshToken: (_ctx, client) => client.grantTypeAllowed('refresh_token'),
     features: {
       devInteractions: { enabled: false },

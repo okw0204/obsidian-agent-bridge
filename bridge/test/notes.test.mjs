@@ -189,10 +189,17 @@ test('ChatGPT reads the Muse view and OAuth survives restart and revocation', as
   assert.match(denied.headers.get('www-authenticate'), /resource_metadata=/);
   assert.deepEqual((await (await request('/.well-known/oauth-protected-resource/mcp')).json()).authorization_servers, [baseUrl]);
   const discovery = await (await request('/.well-known/oauth-authorization-server')).json();
-  const registration = await jsonPost(discovery.registration_endpoint, {
+  const clientMetadata = {
     redirect_uris: [chatgpt.redirectUri], token_endpoint_auth_method: 'none',
     grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'],
-  });
+  };
+  const unapproved = `${baseUrl}/other-callback`;
+  for (const redirect_uris of [[unapproved], [chatgpt.redirectUri, unapproved]]) {
+    const rejected = await jsonPost(discovery.registration_endpoint, { ...clientMetadata, redirect_uris });
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.json()).error, 'invalid_client_metadata');
+  }
+  const registration = await jsonPost(discovery.registration_endpoint, clientMetadata);
   assert.equal(registration.status, 201, await registration.clone().text());
   const { client_id } = await registration.json();
   const verifier = 'a'.repeat(43);

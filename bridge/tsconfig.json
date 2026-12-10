@@ -4,6 +4,7 @@
     "module": "NodeNext",
     "strict": true,
     "noEmitOnError": true,
+    "skipLibCheck": true,
     "rootDir": "src",
     "outDir": "dist",
     "types": ["node"]

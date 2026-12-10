@@ -1,6 +1,6 @@
 # obsidian-agent-bridge
 
-Muse から、GitHub の指定ブランチにある許可済みの Markdown ノートを読み取る。PC から push した変更も次の読み取りに反映する。この段階では編集や ChatGPT 接続は提供しない。
+Muse と ChatGPT から、GitHub の指定ブランチにある許可済みの Markdown ノートを読み取る。PC から push した変更も次の読み取りに反映する。編集は提供しない。
 
 ## ローカルで起動する
 
@@ -27,3 +27,20 @@ Node.js 26 と Git が必要。`bridge/` で `npm ci` と `npm run build` を実
 3. `totalBytes` に達したらバイト列を連結し、UTF-8 として読み取る。文字の途中で分割されることがあるため、範囲ごとに文字列へ変換しない。
 
 ローカルの受け入れテストは `bridge/` で `npm test` を実行する。架空のノートと隔離した Git リポジトリを使用し、実 Vault や GitHub の資格情報は不要。
+
+## ChatGPT を接続する
+
+ChatGPT を使う場合は、次の環境変数をすべて設定する。設定しなければ Muse の読み取り API のみ有効になる。
+
+| 環境変数 | 値 |
+| --- | --- |
+| `BRIDGE_CHATGPT_ORIGIN` | 公開 HTTPS URL のオリジン。末尾の `/` は含めない |
+| `BRIDGE_CHATGPT_DATABASE` | OAuth 専用 SQLite ファイルの絶対パス。サービス利用者だけがアクセスできる永続ディレクトリに置く |
+| `BRIDGE_CHATGPT_CONNECTION_KEY` | 接続確認画面に入力する秘密値。`openssl rand -hex 32` で Muse のキーとは別に生成する |
+| `BRIDGE_CHATGPT_REDIRECT_URI` | ChatGPT が表示する OAuth コールバック URL。完全一致で許可する |
+
+リバースプロキシは公開オリジンのホストと HTTPS プロトコルを Bridge に渡し、外部から指定された転送ヘッダーは上書きする。ChatGPT には公開 URL の `/mcp` を登録し、接続確認画面で接続用キーを入力する。このキーは編集の承認用ログインや Git の資格情報とは別に管理する。
+
+MCP ツール `read_note` は REST API と同じ本文・commit・許可範囲を使う。範囲指定には `offset`、`limit`、`commit` を使い、エラーはツール結果に入る。
+
+接続を失効するには、接続確認画面の接続 ID を控え、サーバーで同じ `BRIDGE_CHATGPT_DATABASE` を設定して `npm start -- revoke-chatgpt <接続ID>` を実行する。失効は Bridge の再起動後も有効で、同じ登録を再利用できない。通常の再起動ではデータベースを残す。

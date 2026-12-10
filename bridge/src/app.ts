@@ -2,12 +2,14 @@ import { isUtf8 } from 'node:buffer';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { gitNotes, MAX_READ_BYTES, NoteReadError } from './git-notes.js';
+import { mountChatGPT, type ChatGPTConfig } from './chatgpt.js';
 
 export interface ReadConfig {
   repo: string;
   branch: string;
   allowedPaths: readonly string[];
   museToken: string;
+  chatgpt?: ChatGPTConfig;
 }
 
 function notePath(value: unknown): value is string {
@@ -40,47 +42,46 @@ export function createApp(config: ReadConfig) {
     res.set('X-Content-Type-Options', 'nosniff');
     next();
   });
+  const readNote = async ({ path, offset, limit, commit }: Record<string, unknown>) => {
+    let range;
+    if (offset !== undefined || limit !== undefined || commit !== undefined) {
+      const start = typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0 ? offset : unsigned(offset);
+      const length = typeof limit === 'number' && Number.isSafeInteger(limit) && limit >= 0 ? limit : unsigned(limit);
+      const validCommit = typeof commit === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit);
+      if (start === undefined || length === undefined || length === 0 || length > MAX_READ_BYTES
+        || (commit === undefined ? start !== 0 : !validCommit)) {
+        return { status: 400, body: { error: 'invalid_range', maxBytes: MAX_READ_BYTES } };
+      }
+      range = { offset: start, limit: length, commit: validCommit ? commit : undefined };
+    }
+    if (!notePath(path) || !allowed.has(path)) {
+      return { status: 404, body: { error: 'not_found' } };
+    }
+    try {
+      const { bytes, commit, totalBytes } = await read(path, range);
+      const meta = { path, commit, totalBytes };
+      if (range) {
+        return { status: 200, body: { ...meta, offset: range.offset, encoding: 'base64', data: bytes.toString('base64') } };
+      }
+      if (!isUtf8(bytes)) return { status: 422, body: { error: 'invalid_utf8' } };
+      return { status: 200, body: { ...meta, text: bytes.toString('utf8') } };
+    } catch (e) {
+      if (!(e instanceof NoteReadError)) throw e;
+      const errors = { 413: 'range_required', 404: 'not_found', 409: 'revision_changed', 416: 'range_not_satisfiable', 503: 'shared_state_unavailable' };
+      const details = e.status === 413 ? { totalBytes: e.totalBytes, maxBytes: MAX_READ_BYTES } : {};
+      return { status: e.status, body: { error: errors[e.status], ...details } };
+    }
+  };
   app.get('/api/note', async (req, res) => {
     const token = /^Bearer ([^\s]+)$/i.exec(req.get('authorization') ?? '')?.[1];
     if (!token || !timingSafeEqual(key, tokenHash(token))) {
       res.set('WWW-Authenticate', 'Bearer').status(401).json({ error: 'unauthorized' });
       return;
     }
-    const { path, offset, limit, commit } = req.query;
-    let range;
-    if (offset !== undefined || limit !== undefined || commit !== undefined) {
-      const start = unsigned(offset), length = unsigned(limit);
-      const validCommit = typeof commit === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit);
-      if (start === undefined || length === undefined || length === 0 || length > MAX_READ_BYTES
-        || (commit === undefined ? start !== 0 : !validCommit)) {
-        res.status(400).json({ error: 'invalid_range', maxBytes: MAX_READ_BYTES });
-        return;
-      }
-      range = { offset: start, limit: length, commit: validCommit ? commit : undefined };
-    }
-    if (!notePath(path) || !allowed.has(path)) {
-      res.status(404).json({ error: 'not_found' });
-      return;
-    }
-    try {
-      const { bytes, commit, totalBytes } = await read(path, range);
-      const meta = { path, commit, totalBytes };
-      if (range) {
-        res.json({ ...meta, offset: range.offset, encoding: 'base64', data: bytes.toString('base64') });
-      } else if (!isUtf8(bytes)) {
-        res.status(422).json({ error: 'invalid_utf8' });
-      } else {
-        res.json({ ...meta, text: bytes.toString('utf8') });
-      }
-    } catch (e) {
-      if (!(e instanceof NoteReadError)) throw e;
-      if (e.status === 413) res.status(413).json({ error: 'range_required', totalBytes: e.totalBytes, maxBytes: MAX_READ_BYTES });
-      else if (e.status === 404) res.status(404).json({ error: 'not_found' });
-      else if (e.status === 409) res.status(409).json({ error: 'revision_changed' });
-      else if (e.status === 416) res.status(416).json({ error: 'range_not_satisfiable' });
-      else res.status(503).json({ error: 'shared_state_unavailable' });
-    }
+    const { status, body } = await readNote(req.query);
+    res.status(status).json(body);
   });
+  if (config.chatgpt) mountChatGPT(app, config.chatgpt, readNote);
   app.use((_req, res) => { res.status(404).json({ error: 'not_found' }); });
   app.use((_err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     res.status(500).json({ error: 'internal_error' });

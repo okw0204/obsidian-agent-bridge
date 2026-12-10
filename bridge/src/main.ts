@@ -1,7 +1,17 @@
 import { isAbsolute } from 'node:path';
 import { createApp } from './app.js';
+import { oauthStore } from './oauth-store.js';
 
 try {
+  const { BRIDGE_CHATGPT_ORIGIN: origin, BRIDGE_CHATGPT_DATABASE: database,
+    BRIDGE_CHATGPT_CONNECTION_KEY: connectionKey, BRIDGE_CHATGPT_REDIRECT_URI: redirectUri } = process.env;
+  if (process.argv[2] === 'revoke-chatgpt') {
+    const id = process.argv[3];
+    if (!database || !isAbsolute(database) || !id || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('invalid revocation');
+    const state = oauthStore(database);
+    try { state.revoke(id); } finally { state.close(); }
+    process.stdout.write('ChatGPT 接続を失効しました。\n');
+  } else {
   const { BRIDGE_GIT_DIR: repo, BRIDGE_BRANCH: branch, BRIDGE_ALLOWED_NOTES: notes,
     BRIDGE_MUSE_TOKEN: museToken, PORT = '8788' } = process.env;
   if (!repo || !isAbsolute(repo) || !branch || notes === undefined || !museToken) {
@@ -9,11 +19,18 @@ try {
   }
   const port = Number(PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('invalid port');
-  const app = createApp({ repo, branch, allowedPaths: JSON.parse(notes), museToken });
+  let chatgpt;
+  if ([origin, database, connectionKey, redirectUri].some(value => value !== undefined)) {
+    if (!origin || !database || !connectionKey || !redirectUri) throw new Error('incomplete ChatGPT configuration');
+    if (connectionKey === museToken) throw new Error('separate connection keys required');
+    chatgpt = { origin, database, connectionKey, redirectUri };
+  }
+  const app = createApp({ repo, branch, allowedPaths: JSON.parse(notes), museToken, chatgpt });
   app.listen(port, '127.0.0.1', (error?: Error) => {
     if (error) { process.stderr.write('HTTP サーバーを開始できませんでした。\n'); process.exitCode = 1; }
   });
+  }
 } catch {
-  process.stderr.write('起動設定を確認してください。Git の保存先・ブランチ・公開するノート・Muse のキー・ポートの指定が必要です。\n');
+  process.stderr.write('Bridge の設定またはコマンド引数を確認してください。\n');
   process.exitCode = 1;
 }

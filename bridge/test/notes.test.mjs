@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -19,7 +20,7 @@ const initialText = '# 共有ノート\n';
 // Its string length fits the whole-note limit, but its UTF-8 byte length does not.
 const largeNote = Buffer.from('---\r\nstatus: test\r\n---\r\n# π🚲\\\r\n'.padEnd(262_144, 'x'));
 
-async function fixture(t) {
+async function fixture(t, chatgptEnabled = false) {
   const root = await mkdtemp(join(tmpdir(), 'muse-notes-'));
   let server;
   t.after(async () => {
@@ -57,21 +58,34 @@ async function fixture(t) {
   git(work, 'push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`, 'HEAD:refs/heads/main');
   git(root, 'clone', '--quiet', '--bare', '--no-local', '--origin', 'origin', '--branch', branch, remote, repo);
 
-  server = createServer(createApp({
-    repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath], museToken,
-  }));
+  server = createServer();
   const listening = once(server, 'listening');
   server.listen(0, '127.0.0.1');
   await listening;
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const chatgpt = chatgptEnabled ? { origin: baseUrl, database: join(root, 'oauth.sqlite'),
+    connectionKey: 'b'.repeat(64), redirectUri: `${baseUrl}/client-callback` } : undefined;
+  const app = () => createApp({
+    repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath], museToken, chatgpt,
+  });
+  server.on('request', app());
 
   return {
     initialCommit,
+    baseUrl, chatgpt,
+    async restart() {
+      await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      server = createServer(app());
+      const ready = once(server, 'listening');
+      server.listen(port, '127.0.0.1');
+      await ready;
+    },
     async getNote(path, { token = museToken, range = {} } = {}) {
       const url = new URL('/api/note', baseUrl);
       url.searchParams.set('path', path);
       for (const [key, value] of Object.entries(range)) url.searchParams.set(key, value);
-      const headers = token === null ? {} : { authorization: `Bearer ${token}` };
+      const headers = { connection: 'close', ...(token === null ? {} : { authorization: `Bearer ${token}` }) };
       const response = await fetch(url, { headers, signal: AbortSignal.timeout(5_000) });
       return {
         status: response.status,
@@ -157,4 +171,102 @@ test('Muse can read byte ranges of a note too large to read whole', async t => {
     status: 409, body: '{"error":"revision_changed"}',
   });
   assert.equal((await getNote(largePath)).status, 404);
+});
+
+test('ChatGPT reads the Muse view and OAuth survives restart and revocation', async t => {
+  const { baseUrl, chatgpt, getNote, restart } = await fixture(t, true);
+  const resource = `${baseUrl}/mcp`;
+  const request = (path, options = {}) => fetch(new URL(path, baseUrl), {
+    redirect: 'manual', signal: AbortSignal.timeout(4000), ...options,
+    headers: { connection: 'close', ...options.headers },
+  });
+  const jsonPost = (path, body, headers = {}) => request(path, { method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  const mcp = (token, method, params) => jsonPost('/mcp', { jsonrpc: '2.0', id: 1, method, params },
+    { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream' });
+  const denied = await mcp(museToken, 'tools/list');
+  assert.equal(denied.status, 401);
+  assert.match(denied.headers.get('www-authenticate'), /resource_metadata=/);
+  assert.deepEqual((await (await request('/.well-known/oauth-protected-resource/mcp')).json()).authorization_servers, [baseUrl]);
+  const discovery = await (await request('/.well-known/oauth-authorization-server')).json();
+  const clientMetadata = {
+    redirect_uris: [chatgpt.redirectUri], token_endpoint_auth_method: 'none',
+    grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'],
+  };
+  const unapproved = `${baseUrl}/other-callback`;
+  for (const redirect_uris of [[unapproved], [chatgpt.redirectUri, unapproved]]) {
+    const rejected = await jsonPost(discovery.registration_endpoint, { ...clientMetadata, redirect_uris });
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.json()).error, 'invalid_client_metadata');
+  }
+  const registration = await jsonPost(discovery.registration_endpoint, clientMetadata);
+  assert.equal(registration.status, 201, await registration.clone().text());
+  const { client_id } = await registration.json();
+  const verifier = 'a'.repeat(43);
+  const authorize = new URL(discovery.authorization_endpoint);
+  authorize.search = new URLSearchParams({ client_id, response_type: 'code', redirect_uri: chatgpt.redirectUri,
+    resource, scope: 'notes:read', state: 'client-state', code_challenge_method: 'S256',
+    code_challenge: createHash('sha256').update(verifier).digest('base64url') });
+  const cookies = new Map();
+  function remember(response) {
+    for (const entry of response.headers.getSetCookie()) {
+      const pair = entry.split(';', 1)[0];
+      cookies.set(pair.split('=', 1)[0], pair);
+    }
+    return response;
+  }
+  const cookie = () => [...cookies.values()].join('; ');
+  let response = remember(await request(authorize));
+  const interaction = response.headers.get('location');
+  assert.match(interaction, /\/connect\//);
+  assert.equal((await request(interaction, { headers: { cookie: cookie() } })).status, 200);
+  const consent = key => request(interaction, { method: 'POST', headers: { origin: baseUrl, cookie: cookie() },
+    body: new URLSearchParams({ key }) });
+  assert.equal((await consent(museToken)).status, 401);
+  response = remember(await consent(chatgpt.connectionKey));
+  for (let hop = 0; hop < 5; hop++) {
+    const location = response.headers.get('location');
+    assert.ok(location, await response.text());
+    if (location.startsWith(chatgpt.redirectUri)) break;
+    response = remember(await request(location, { headers: { cookie: cookie() } }));
+  }
+  const callback = new URL(response.headers.get('location'));
+  assert.equal(callback.origin + callback.pathname, chatgpt.redirectUri);
+  assert.equal(callback.searchParams.get('state'), 'client-state');
+  const tokenRequest = args => request(discovery.token_endpoint, { method: 'POST', body: new URLSearchParams({ client_id, ...args }) });
+  const issued = await tokenRequest({ grant_type: 'authorization_code', code: callback.searchParams.get('code'),
+    code_verifier: verifier, redirect_uri: chatgpt.redirectUri, resource });
+  assert.equal(issued.status, 200, await issued.clone().text());
+  const tokens = await issued.json();
+  assert.ok(tokens.refresh_token);
+  const { keys } = await (await request(discovery.jwks_uri)).json();
+  const result = async (token, path, range = {}) => {
+    const call = await mcp(token, 'tools/call', { name: 'read_note', arguments: { path, ...range } });
+    assert.equal(call.status, 200, await call.clone().text());
+    return JSON.parse((await call.json()).result.content[0].text);
+  };
+  assert.deepEqual(await result(tokens.access_token, livePath), (await getNote(livePath)).body);
+  const range = { offset: 0, limit: 29 };
+  assert.deepEqual(await result(tokens.access_token, largePath, range), (await getNote(largePath, { range })).body);
+  assert.deepEqual(await result(tokens.access_token, invisiblePath), { error: 'not_found' });
+  assert.deepEqual(await result(tokens.access_token, symlinkPath), { error: 'not_found' });
+  assert.equal((await getNote(livePath, { token: tokens.access_token })).status, 401);
+  const tools = await (await mcp(tokens.access_token, 'tools/list')).json();
+  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['read_note']);
+  await restart();
+  assert.deepEqual((await (await request(discovery.jwks_uri)).json()).keys, keys);
+  assert.deepEqual(await result(tokens.access_token, livePath), (await getNote(livePath)).body);
+  const refresh = token => tokenRequest({ grant_type: 'refresh_token', refresh_token: token, resource });
+  const refreshed = await refresh(tokens.refresh_token);
+  assert.equal(refreshed.status, 200, await refreshed.clone().text());
+  const next = await refreshed.json();
+  execFileSync(process.execPath, ['dist/main.js', 'revoke-chatgpt', client_id], {
+    env: { ...process.env, BRIDGE_CHATGPT_DATABASE: chatgpt.database },
+  });
+  assert.equal((await mcp(next.access_token, 'tools/list')).status, 401);
+  await restart();
+  assert.equal((await mcp(next.access_token, 'tools/list')).status, 401);
+  const revoked = await refresh(next.refresh_token ?? tokens.refresh_token);
+  assert.equal(revoked.status, 401);
+  assert.equal((await revoked.json()).error, 'invalid_client');
 });

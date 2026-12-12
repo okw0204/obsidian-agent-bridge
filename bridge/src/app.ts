@@ -4,17 +4,19 @@ import express from 'express';
 import { gitNotes, MAX_LINK_SOURCE_BYTES, MAX_READ_BYTES, NoteReadError, type ByteRange, type NoteSnapshot } from './git-notes.js';
 import { mountChatGPT, type ChatGPTConfig } from './chatgpt.js';
 import { relatedPaths } from './note-links.js';
+import { attachmentType, readAttachmentImage } from './attachments.js';
 
 export interface ReadConfig {
   repo: string;
   branch: string;
   allowedPaths: readonly string[];
+  allowedAttachments?: readonly string[];
   museToken: string;
   chatgpt?: ChatGPTConfig;
 }
 
-function notePath(value: unknown): value is string {
-  return typeof value === 'string' && value.isWellFormed() && /\.md$/i.test(value) && !/[\\:\x00-\x1f\x7f]/.test(value)
+function safePath(value: unknown): value is string {
+  return typeof value === 'string' && value.isWellFormed() && !/[\\:\x00-\x1f\x7f]/.test(value)
     && value.split('/').every(part => part !== '' && !part.startsWith('.'));
 }
 
@@ -28,12 +30,15 @@ function unsigned(value: unknown): number | undefined {
 const tokenHash = (token: string) => createHash('sha256').update(token).digest();
 
 export function createApp(config: ReadConfig) {
+  const attachmentPaths = config.allowedAttachments === undefined ? [] : config.allowedAttachments;
   if (!config.repo || !config.branch || !/^[A-Za-z0-9._~+\/=-]{32,}$/.test(config.museToken)
-    || !Array.isArray(config.allowedPaths) || !config.allowedPaths.every(notePath)) {
+    || !Array.isArray(config.allowedPaths) || !config.allowedPaths.every(path => safePath(path) && /\.md$/i.test(path))
+    || !Array.isArray(attachmentPaths) || !attachmentPaths.every(path => safePath(path) && attachmentType(path))) {
     throw new Error('読み取り設定が不正です');
   }
   const allowed = new Set(config.allowedPaths);
   const allowedPaths = [...allowed];
+  const attachments = new Set(attachmentPaths);
   const allowedNote = (path: unknown): path is string => typeof path === 'string' && allowed.has(path);
   const key = tokenHash(config.museToken);
   const snapshot = gitNotes(config.repo, config.branch);
@@ -107,6 +112,25 @@ export function createApp(config: ReadConfig) {
       return { status: 200, body: { commit, paths: relatedPaths(path, bytes.toString('utf8'), visible) } };
     });
   };
+  const readAttachment = async ({ path, page }: Record<string, unknown>) => {
+    if (typeof path !== 'string' || !attachments.has(path)) {
+      return { status: 404, body: { error: 'not_found' } };
+    }
+    const type = attachmentType(path);
+    const number = typeof page === 'number' ? page : unsigned(page);
+    if (type === 'application/pdf'
+      ? number === undefined || !Number.isInteger(number) || number < 1 || number > 2_147_483_647
+      : page !== undefined) {
+      return { status: 400, body: { error: 'invalid_page' } };
+    }
+    return withSnapshot(async view => {
+      const oid = (await view.entries([path])).get(path);
+      if (!oid || !type) throw new NoteReadError(404);
+      const image = await readAttachmentImage(view, oid, type, number);
+      if ('error' in image) return { status: image.status, body: { error: image.error } };
+      return { status: 200, body: { path, commit: view.commit, page: number, ...image } };
+    });
+  };
   const museAuth: express.RequestHandler = (req, res, next) => {
     const token = /^Bearer ([^\s]+)$/i.exec(req.get('authorization') ?? '')?.[1];
     if (!token || !timingSafeEqual(key, tokenHash(token))) {
@@ -118,13 +142,14 @@ export function createApp(config: ReadConfig) {
   for (const [route, run] of [
     ['/api/note', readNote], ['/api/notes', listNotes],
     ['/api/notes/search', searchNotes], ['/api/note/links', listLinks],
+    ['/api/attachment', readAttachment],
   ] as const) {
     app.get(route, museAuth, async (req, res) => {
       const { status, body } = await run(req.query);
       res.status(status).json(body);
     });
   }
-  if (config.chatgpt) mountChatGPT(app, config.chatgpt, { readNote, listNotes, searchNotes, listLinks });
+  if (config.chatgpt) mountChatGPT(app, config.chatgpt, { readNote, listNotes, searchNotes, listLinks, readAttachment });
   app.use((_req, res) => { res.status(404).json({ error: 'not_found' }); });
   app.use((_err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     res.status(500).json({ error: 'internal_error' });

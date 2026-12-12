@@ -41,7 +41,33 @@ const liveWithLinks = `${initialText}
 const tail = '\r\nLate Search Needle\r\n';
 const largeNote = Buffer.from('---\r\nstatus: test\r\n---\r\n# π🚲\\\r\n'.padEnd(262_144 - tail.length, 'x') + tail);
 
-async function fixture(t, chatgptEnabled = false, extraPaths = []) {
+const imagePath = 'Notes/pixel.png';
+const pdfPath = 'Notes/pages.pdf';
+const hiddenImage = 'Notes/private.png';
+const linkedSymlink = 'Notes/alias.png';
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jzFcAAAAASUVORK5CYII=', 'base64');
+
+function twoPagePdf() {
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+    ...[5, 6].map(id => `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 50] /Contents ${id} 0 R >>`),
+    ...['1 0 0', '0 0 1'].map(color => {
+      const stream = `${color} rg 0 0 50 50 re f\n`;
+      return `<< /Length ${stream.length} >>\nstream\n${stream}endstream`;
+    }),
+  ];
+  // Match the size of the largest sampled Vault PDF without rendering thousands of pages.
+  let pdf = `%PDF-1.4\n${`%${' '.repeat(1022)}\n`.repeat(37 * 1024)}`;
+  const offsets = objects.map((object, index) => {
+    const offset = pdf.length;
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+    return offset;
+  });
+  return `${pdf}xref\n0 7\n0000000000 65535 f \n${offsets.map(offset => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
+}
+
+async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttachments) {
   const root = await mkdtemp(join(tmpdir(), 'muse-notes-'));
   let server;
   t.after(async () => {
@@ -77,6 +103,12 @@ async function fixture(t, chatgptEnabled = false, extraPaths = []) {
   await writeFile(join(work, relatedPath), relatedText);
   await writeFile(join(work, unlinkedPath), 'Only literal examples mention this note.');
   await symlink('Private.md', join(work, symlinkPath));
+  if (allowedAttachments) {
+    await writeFile(join(work, imagePath), png);
+    await writeFile(join(work, pdfPath), twoPagePdf());
+    await writeFile(join(work, hiddenImage), 'private attachment marker');
+    await symlink('private.png', join(work, linkedSymlink));
+  }
   const initialCommit = commitWork('Publish initial notes');
   // Only the configured branch advances, not the remote's default branch.
   git(work, 'push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`, 'HEAD:refs/heads/main');
@@ -94,6 +126,7 @@ async function fixture(t, chatgptEnabled = false, extraPaths = []) {
     connectionKey: 'b'.repeat(64), redirectUri: `${baseUrl}/client-callback` } : undefined;
   const app = () => createApp({
     repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath, unlinkedPath, relatedPath, ...extraPaths], museToken, chatgpt,
+    allowedAttachments,
   });
   server.on('request', app());
 
@@ -120,6 +153,7 @@ async function fixture(t, chatgptEnabled = false, extraPaths = []) {
       git(work, 'push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`);
       return commit;
     },
+    remoteHead: () => git(remote, 'rev-parse', `refs/heads/${branch}`),
     disconnectRemote: () => rename(remote, join(root, 'disconnected.git')),
     excludedBlob() {
       const oid = git(work, 'rev-parse', `HEAD:${invisiblePath}`);
@@ -347,8 +381,40 @@ test('Link discovery works when the excluded note body is unavailable', async t 
   await assert.rejects(access(blob), { code: 'ENOENT' });
 });
 
+test('Muse reads only permitted images and individual PDF pages without changing shared state', async t => {
+  const { get, publish, remoteHead } = await fixture(t, false, [], [imagePath, pdfPath, linkedSymlink]);
+  const commit = await publish(livePath, `![[${hiddenImage}]]`);
+  const read = (path, page) => get('/api/attachment', page === undefined ? { path } : { path, page });
+  assert.equal((await get('/api/attachment', { path: imagePath }, { token: null })).status, 401);
+  assert.deepEqual(await read(imagePath), { status: 200, body: {
+    path: imagePath, commit, mimeType: 'image/png', data: png.toString('base64'),
+  } });
+  const first = await read(pdfPath, 1);
+  const second = await read(pdfPath, 2);
+  for (const [page, response] of [[1, first], [2, second]]) {
+    assert.equal(response.status, 200);
+    assert.equal(response.body.page, page);
+    assert.equal(response.body.commit, commit);
+    assert.equal(response.body.mimeType, 'image/png');
+    assert.equal(Buffer.from(response.body.data, 'base64').subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  }
+  assert.notEqual(first.body.data, second.body.data);
+  for (const page of [undefined, 0, '1.5']) assert.equal((await read(pdfPath, page)).status, 400);
+  assert.equal((await read(pdfPath, 3)).status, 422);
+  for (const path of [hiddenImage, linkedSymlink, 'Notes/missing.png', 'Notes/../Notes/pixel.png']) {
+    assert.deepEqual(await read(path), { status: 404, body: '{"error":"not_found"}' });
+  }
+  assert.equal(remoteHead(), commit);
+  await publish(imagePath, Buffer.alloc(5 * 1024 * 1024 + 1));
+  assert.deepEqual(await read(imagePath), { status: 413, body: '{"error":"attachment_too_large"}' });
+  await publish(imagePath, 'not an image');
+  assert.deepEqual(await read(imagePath), { status: 422, body: '{"error":"invalid_image"}' });
+  await publish(pdfPath, 'not a PDF');
+  assert.deepEqual(await read(pdfPath, 1), { status: 422, body: '{"error":"pdf_page_unavailable"}' });
+});
+
 test('ChatGPT reads the Muse view and OAuth survives restart and revocation', async t => {
-  const { baseUrl, chatgpt, get, getNote, publish, restart } = await fixture(t, true, [archivedPrivatePath, nestedPath]);
+  const { baseUrl, chatgpt, get, getNote, publish, restart } = await fixture(t, true, [archivedPrivatePath, nestedPath], [imagePath, pdfPath]);
   const resource = `${baseUrl}/mcp`;
   const request = (path, options = {}) => fetch(new URL(path, baseUrl), {
     redirect: 'manual', signal: AbortSignal.timeout(4000), ...options,
@@ -428,7 +494,17 @@ test('ChatGPT reads the Muse view and OAuth survives restart and revocation', as
   assert.deepEqual(await result(tokens.access_token, symlinkPath), { error: 'not_found' });
   assert.equal((await getNote(livePath, { token: tokens.access_token })).status, 401);
   const tools = await (await mcp(tokens.access_token, 'tools/list')).json();
-  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['read_note', 'list_notes', 'search_notes', 'list_note_links']);
+  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['read_note', 'list_notes', 'search_notes', 'list_note_links', 'read_attachment']);
+  for (const args of [{ path: imagePath }, { path: pdfPath, page: 2 }]) {
+    const response = await mcp(tokens.access_token, 'tools/call', { name: 'read_attachment', arguments: args });
+    const { result } = await response.json();
+    const { body: { data, ...meta } } = await get('/api/attachment', args);
+    assert.equal(result.isError, false);
+    assert.deepEqual(result.content[1], { type: 'image', mimeType: meta.mimeType, data });
+    assert.deepEqual(JSON.parse(result.content[0].text), meta);
+  }
+  assert.deepEqual(await tool(tokens.access_token, 'read_attachment', { path: hiddenImage }),
+    { isError: true, body: { error: 'not_found' } });
   const call = (name, args = {}) => tool(tokens.access_token, name, args);
   const { body: listing } = await call('list_notes');
   assert.deepEqual(listing, (await get('/api/notes')).body);

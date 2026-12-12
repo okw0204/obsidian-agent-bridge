@@ -21,7 +21,7 @@ const hash = (value: string) => createHash('sha256').update(value).digest();
 type NoteOperation = (input: Record<string, unknown>) => Promise<{ status: number; body: object }>;
 
 export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
-  notes: Record<'readNote' | 'listNotes' | 'searchNotes' | 'listLinks', NoteOperation>) {
+  notes: Record<'readNote' | 'listNotes' | 'searchNotes' | 'listLinks' | 'readAttachment', NoteOperation>) {
   const origin = new URL(config.origin);
   const redirect = new URL(config.redirectUri);
   const loopback = (url: URL) => url.protocol === 'http:' && url.hostname === '127.0.0.1';
@@ -131,6 +131,23 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
       z.strictObject({ q: z.string() }), notes.searchNotes);
     register('list_note_links', '関連ノートの一覧', '指定ノートからたどれるノートのパスを返す。返されたパスを read_note に渡せる。',
       z.strictObject({ path: z.string() }), notes.listLinks);
+    server.registerTool('read_attachment', {
+      title: '添付ファイルを読む',
+      description: '許可された画像、または PDF の指定ページを画像として取得する。path は Vault ルートからのパス。PDF では 1 始まりの page が必要。',
+      inputSchema: z.strictObject({ path: z.string(), page: z.number().optional() }),
+      annotations: { readOnlyHint: true },
+    }, async input => {
+      const { status, body } = await notes.readAttachment(input);
+      if (status === 200 && 'data' in body && typeof body.data === 'string'
+        && 'mimeType' in body && typeof body.mimeType === 'string') {
+        const { data, mimeType, ...meta } = body;
+        return { isError: false, content: [
+          { type: 'text', text: JSON.stringify({ ...meta, mimeType }) },
+          { type: 'image', data, mimeType },
+        ] };
+      }
+      return { isError: true, content: [{ type: 'text', text: JSON.stringify(body) }] };
+    });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => { void server.close().catch(() => {}); });
     await server.connect(transport);

@@ -180,6 +180,14 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
     },
     remoteHead: () => git(remote, 'rev-parse', `refs/heads/${branch}`),
     remoteGit: (...args) => git(remote, ...args),
+    async receivePack(script) {
+      const wrapper = join(root, 'receive-pack');
+      await writeFile(wrapper, `#!/bin/sh\n${script}\n`, { mode: 0o700 });
+      git(repo, 'config', 'remote.origin.receivepack', wrapper);
+    },
+    async postReceive(script) {
+      await writeFile(join(remote, 'hooks', 'post-receive'), `#!/bin/sh\n${script}\n`, { mode: 0o700 });
+    },
     async edit(commit, operations, token = museWriteToken) {
       const response = await fetch(`${baseUrl}/api/notes/edit`, {
         method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
@@ -208,13 +216,16 @@ test('Muse publishes an isolated batch and rejects stale, excluded and read-only
   const operations = [
     { op: 'create', path: missingPath, text: '# 新規\r\n\\本文\r\n' },
     { op: 'append', path: livePath, text: '追記\n' },
-    { op: 'replace', path: largePath, start: 5, end: 17, text: 'status: 新規' },
+    { op: 'replace', path: largePath, start: 13, end: 17, text: 'provisional' },
+    { op: 'replace', path: largePath, start: 13, end: 26, text: '新規\r\n' },
   ];
   assert.equal((await edit(initialCommit, operations, museToken)).status, 403);
   for (const path of [invisiblePath, symlinkPath]) {
     assert.equal((await edit(initialCommit, [...operations, { op: 'create', path, text: 'no' }])).status, 404);
     assert.equal(remoteHead(), initialCommit);
   }
+  const huge = Buffer.concat([largeNote, Buffer.alloc(8.25 * 1024 * 1024, 'x')]);
+  await publish(largePath, huge);
   const latest = await publish(relatedPath, 'PC 先行更新\n');
   assert.equal((await edit(initialCommit, operations)).status, 409);
   const [a, b] = await Promise.all([edit(latest, operations), edit(latest, operations)]);
@@ -229,12 +240,47 @@ test('Muse publishes an isolated batch and rejects stale, excluded and read-only
     [largePath, livePath, missingPath].sort());
   assert.equal((await getNote(missingPath)).body.text, operations[0].text);
   assert.equal((await getNote(livePath)).body.text, `${initialText}追記\n`);
-  const actual = execFileSync('git', ['show', `${commit}:${largePath}`], { cwd: remoteGit('rev-parse', '--absolute-git-dir') });
-  assert.deepEqual(actual, Buffer.concat([Buffer.from('---\r\nstatus: 新規'), largeNote.subarray(17)]));
+  const actual = execFileSync('git', ['show', `${commit}:${largePath}`], {
+    cwd: remoteGit('rev-parse', '--absolute-git-dir'), maxBuffer: 10 * 1024 * 1024,
+  });
+  assert.deepEqual(actual, Buffer.concat([Buffer.from('---\r\nstatus: 新規'), huge.subarray(17)]));
   assert.deepEqual(await edit(commit, [{ op: 'replace', path: livePath, start: 0, end: Buffer.byteLength(`${initialText}追記\n`), text: '---\nstatus: test\n---\n' }]),
     { status: 409, body: { error: 'approval_required' } });
   assert.equal((await edit(commit, [{ op: 'replace', path: livePath, start: 3, end: 3, text: 'no' }])).status, 416);
   assert.equal(remoteHead(), commit);
+});
+
+test('Approval recognizes body text after an empty Properties block', async t => {
+  const { edit, publish, remoteHead } = await fixture(t, false, [], undefined, true);
+  const text = '---\r\n---\r\n本文\r\n---\r\n';
+  const commit = await publish(livePath, text);
+  assert.deepEqual(await edit(commit, [{ op: 'replace', path: livePath, start: 10, end: Buffer.byteLength(text), text: '' }]),
+    { status: 409, body: { error: 'approval_required' } });
+  assert.equal(remoteHead(), commit);
+});
+
+test('A normal push refuses a rewind between the last fetch and the remote advertisement', async t => {
+  const { initialCommit, edit, publish, remoteHead, receivePack } = await fixture(t, false, [], undefined, true);
+  const commit = await publish(livePath, 'PC update\n');
+  await receivePack(`git -C "$1" update-ref refs/heads/${branch} ${initialCommit} ${commit} || exit 1
+exec git receive-pack "$@"`);
+  assert.deepEqual(await edit(commit, [{ op: 'append', path: livePath, text: 'AI update\n' }]),
+    { status: 409, body: { error: 'revision_changed' } });
+  assert.equal(remoteHead(), initialCommit);
+});
+
+test('A published edit is reported as superseded when the shared note changes before confirmation', async t => {
+  const { initialCommit, edit, remoteHead, remoteGit, getNote, postReceive } = await fixture(t, false, [], undefined, true);
+  await postReceive(`read -r old new ref
+tree=$(git rev-parse "$old^{tree}") || exit 1
+next=$(git -c user.name=PC -c user.email=pc@example.invalid commit-tree "$tree" -p "$new" -m "PC follow-up") || exit 1
+git update-ref "$ref" "$next" "$new"`);
+  const result = await edit(initialCommit, [{ op: 'append', path: livePath, text: 'AI update\n' }]);
+  assert.deepEqual(result, { status: 200, body: {
+    commit: remoteGit('rev-parse', `${remoteHead()}^`), paths: [livePath], source: 'muse', superseded: true,
+  } });
+  assert.equal(remoteGit('show', `${result.body.commit}:${livePath}`), `${initialText}AI update`);
+  assert.equal((await getNote(livePath)).body.text, initialText);
 });
 
 test('Approval counts changed notes instead of operations', async t => {
@@ -509,7 +555,10 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
     { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream' });
   const denied = await mcp(museToken, 'tools/list');
   assert.equal(denied.status, 401);
-  assert.match(denied.headers.get('www-authenticate'), /resource_metadata=/);
+  const challenge = denied.headers.get('www-authenticate');
+  assert.match(challenge, /resource_metadata=/);
+  const advertisedScope = /scope="([^"]+)"/.exec(challenge)?.[1];
+  assert.equal(advertisedScope, 'notes:read notes:write');
   assert.deepEqual((await (await request('/.well-known/oauth-protected-resource/mcp')).json()).authorization_servers, [baseUrl]);
   const discovery = await (await request('/.well-known/oauth-authorization-server')).json();
   const clientMetadata = {
@@ -528,7 +577,7 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
   const verifier = 'a'.repeat(43);
   const authorize = new URL(discovery.authorization_endpoint);
   authorize.search = new URLSearchParams({ client_id, response_type: 'code', redirect_uri: chatgpt.redirectUri,
-    resource, scope: write ? 'notes:read notes:write' : 'notes:read', state: 'client-state', code_challenge_method: 'S256',
+    resource, scope: write ? advertisedScope : 'notes:read', state: 'client-state', code_challenge_method: 'S256',
     code_challenge: createHash('sha256').update(verifier).digest('base64url') });
   const cookies = new Map();
   function remember(response) {

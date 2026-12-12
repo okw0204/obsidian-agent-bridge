@@ -117,7 +117,7 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
     const token = bearer ? await provider.AccessToken.find(bearer).catch(() => undefined) : undefined;
     if (!token || token.accountId !== accountId || !token.clientId || state.isRevoked(token.clientId)
       || ![token.aud].flat().includes(resource) || !token.scope?.split(' ').includes(scope)) {
-      res.set('WWW-Authenticate', `Bearer resource_metadata="${metadata}", scope="${scope}"`).sendStatus(401);
+      res.set('WWW-Authenticate', `Bearer resource_metadata="${metadata}", scope="${scopes.join(' ')}"`).sendStatus(401);
       return;
     }
     const server = new McpServer({ name: 'obsidian-agent-bridge', version: '0.1.0' });

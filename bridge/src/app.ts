@@ -116,19 +116,19 @@ export function createApp(config: ReadConfig) {
     if (typeof path !== 'string' || !attachments.has(path)) {
       return { status: 404, body: { error: 'not_found' } };
     }
-    const type = attachmentType(path);
-    const number = typeof page === 'number' ? page : unsigned(page);
-    if (type === 'application/pdf'
-      ? number === undefined || !Number.isInteger(number) || number < 1 || number > 2_147_483_647
-      : page !== undefined) {
-      return { status: 400, body: { error: 'invalid_page' } };
-    }
     return withSnapshot(async view => {
       const oid = (await view.entries([path])).get(path);
+      const type = attachmentType(path);
       if (!oid || !type) throw new NoteReadError(404);
-      const image = await readAttachmentImage(view, oid, type, number);
+      const pageNumber = typeof page === 'number' ? page : unsigned(page);
+      if (type === 'application/pdf'
+        ? pageNumber === undefined || !Number.isInteger(pageNumber) || pageNumber < 1 || pageNumber > 2_147_483_647
+        : page !== undefined) {
+        return { status: 400, body: { error: 'invalid_page' } };
+      }
+      const image = await readAttachmentImage(view, oid, type, pageNumber);
       if ('error' in image) return { status: image.status, body: { error: image.error } };
-      return { status: 200, body: { path, commit: view.commit, page: number, ...image } };
+      return { status: 200, body: { path, commit: view.commit, page: pageNumber, ...image } };
     });
   };
   const museAuth: express.RequestHandler = (req, res, next) => {

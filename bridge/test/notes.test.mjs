@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { inflateSync } from 'node:zlib';
 import { createApp } from '../dist/app.js';
 
 const branch = 'vault-notes';
@@ -45,7 +46,24 @@ const imagePath = 'Notes/pixel.png';
 const pdfPath = 'Notes/pages.pdf';
 const hiddenImage = 'Notes/private.png';
 const linkedSymlink = 'Notes/alias.png';
-const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jzFcAAAAASUVORK5CYII=', 'base64');
+const pdfSymlink = 'Notes/alias.pdf';
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64');
+
+function firstRgbPixel(encoded) {
+  const bytes = Buffer.from(encoded, 'base64');
+  assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.deepEqual([...bytes.subarray(24, 26)], [8, 2]);
+  const data = [];
+  for (let offset = 8; offset < bytes.length;) {
+    const length = bytes.readUInt32BE(offset);
+    if (bytes.toString('ascii', offset + 4, offset + 8) === 'IDAT') {
+      data.push(bytes.subarray(offset + 8, offset + 8 + length));
+    }
+    offset += length + 12;
+  }
+  // For the first pixel, every PNG row filter predicts zero.
+  return [...inflateSync(Buffer.concat(data)).subarray(1, 4)];
+}
 
 function twoPagePdf() {
   const objects = [
@@ -108,6 +126,7 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
     await writeFile(join(work, pdfPath), twoPagePdf());
     await writeFile(join(work, hiddenImage), 'private attachment marker');
     await symlink('private.png', join(work, linkedSymlink));
+    await symlink('pages.pdf', join(work, pdfSymlink));
   }
   const initialCommit = commitWork('Publish initial notes');
   // Only the configured branch advances, not the remote's default branch.
@@ -382,7 +401,7 @@ test('Link discovery works when the excluded note body is unavailable', async t 
 });
 
 test('Muse reads only permitted images and individual PDF pages without changing shared state', async t => {
-  const { get, publish, remoteHead } = await fixture(t, false, [], [imagePath, pdfPath, linkedSymlink]);
+  const { get, publish, remoteHead } = await fixture(t, false, [], [imagePath, pdfPath, linkedSymlink, pdfSymlink]);
   const commit = await publish(livePath, `![[${hiddenImage}]]`);
   const read = (path, page) => get('/api/attachment', page === undefined ? { path } : { path, page });
   assert.equal((await get('/api/attachment', { path: imagePath }, { token: null })).status, 401);
@@ -391,23 +410,22 @@ test('Muse reads only permitted images and individual PDF pages without changing
   } });
   const first = await read(pdfPath, 1);
   const second = await read(pdfPath, 2);
-  for (const [page, response] of [[1, first], [2, second]]) {
+  for (const [page, response, color] of [[1, first, [255, 0, 0]], [2, second, [0, 0, 255]]]) {
     assert.equal(response.status, 200);
     assert.equal(response.body.page, page);
     assert.equal(response.body.commit, commit);
     assert.equal(response.body.mimeType, 'image/png');
-    assert.equal(Buffer.from(response.body.data, 'base64').subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    assert.deepEqual(firstRgbPixel(response.body.data), color);
   }
-  assert.notEqual(first.body.data, second.body.data);
   for (const page of [undefined, 0, '1.5']) assert.equal((await read(pdfPath, page)).status, 400);
   assert.equal((await read(pdfPath, 3)).status, 422);
-  for (const path of [hiddenImage, linkedSymlink, 'Notes/missing.png', 'Notes/../Notes/pixel.png']) {
+  for (const path of [hiddenImage, linkedSymlink, pdfSymlink, 'Notes/missing.png', 'Notes/../Notes/pixel.png']) {
     assert.deepEqual(await read(path), { status: 404, body: '{"error":"not_found"}' });
   }
   assert.equal(remoteHead(), commit);
   await publish(imagePath, Buffer.alloc(5 * 1024 * 1024 + 1));
   assert.deepEqual(await read(imagePath), { status: 413, body: '{"error":"attachment_too_large"}' });
-  await publish(imagePath, 'not an image');
+  await publish(imagePath, png.subarray(0, 8));
   assert.deepEqual(await read(imagePath), { status: 422, body: '{"error":"invalid_image"}' });
   await publish(pdfPath, 'not a PDF');
   assert.deepEqual(await read(pdfPath, 1), { status: 422, body: '{"error":"pdf_page_unavailable"}' });
@@ -459,7 +477,9 @@ test('ChatGPT reads the Muse view and OAuth survives restart and revocation', as
   let response = remember(await request(authorize));
   const interaction = response.headers.get('location');
   assert.match(interaction, /\/connect\//);
-  assert.equal((await request(interaction, { headers: { cookie: cookie() } })).status, 200);
+  const consentPage = await request(interaction, { headers: { cookie: cookie() } });
+  assert.equal(consentPage.status, 200);
+  assert.match(await consentPage.text(), /ノートと添付ファイルの読み取りを許可/);
   const consent = key => request(interaction, { method: 'POST', headers: { origin: baseUrl, cookie: cookie() },
     body: new URLSearchParams({ key }) });
   assert.equal((await consent(museToken)).status, 401);
@@ -501,6 +521,7 @@ test('ChatGPT reads the Muse view and OAuth survives restart and revocation', as
     const { body: { data, ...meta } } = await get('/api/attachment', args);
     assert.equal(result.isError, false);
     assert.deepEqual(result.content[1], { type: 'image', mimeType: meta.mimeType, data });
+    assert.deepEqual(firstRgbPixel(result.content[1].data), args.page ? [0, 0, 255] : [255, 0, 0]);
     assert.deepEqual(JSON.parse(result.content[0].text), meta);
   }
   assert.deepEqual(await tool(tokens.access_token, 'read_attachment', { path: hiddenImage }),

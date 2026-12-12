@@ -17,10 +17,14 @@ export const attachmentType = (path: string) => types[extname(path).toLowerCase(
 
 function matchesImageType(bytes: Buffer, type: string) {
   switch (type) {
-    case 'image/png': return bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a';
-    case 'image/jpeg': return bytes.subarray(0, 3).toString('hex') === 'ffd8ff';
-    case 'image/gif': return /^GIF8[79]a$/.test(bytes.toString('latin1', 0, 6));
-    case 'image/webp': return bytes.toString('latin1', 0, 4) === 'RIFF' && bytes.toString('latin1', 8, 12) === 'WEBP';
+    case 'image/png': return bytes.length >= 57 && bytes.subarray(0, 16).toString('hex') === '89504e470d0a1a0a0000000d49484452'
+      && bytes.subarray(-12).toString('hex') === '0000000049454e44ae426082';
+    case 'image/jpeg': return bytes.length > 4 && bytes.subarray(0, 3).toString('hex') === 'ffd8ff'
+      && bytes.subarray(-2).toString('hex') === 'ffd9';
+    case 'image/gif': return bytes.length > 14 && /^GIF8[79]a$/.test(bytes.toString('latin1', 0, 6))
+      && bytes.at(-1) === 0x3b;
+    case 'image/webp': return bytes.length > 20 && bytes.toString('latin1', 0, 4) === 'RIFF'
+      && bytes.toString('latin1', 8, 12) === 'WEBP' && bytes.readUInt32LE(4) === bytes.length - 8;
     default: return false;
   }
 }

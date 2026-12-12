@@ -92,7 +92,7 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
     if (!details || details.uid !== req.params.uid || typeof clientId !== 'string' || state.isRevoked(clientId)
       || details.params.redirect_uri !== config.redirectUri) { res.sendStatus(403); return; }
     if (req.method === 'GET') {
-      res.type('html').send(`<!doctype html><html lang="ja"><meta charset="utf-8"><title>ChatGPT 接続</title><h1>ChatGPT にノートの読み取りを許可</h1><p>接続 ID: ${clientId.replace(/[^A-Za-z0-9_-]/g, '')}</p><form method="post"><label>接続用キー <input name="key" type="password" required></label><button>許可する</button></form></html>`);
+      res.type('html').send(`<!doctype html><html lang="ja"><meta charset="utf-8"><title>ChatGPT 接続</title><h1>ChatGPT にノートと添付ファイルの読み取りを許可</h1><p>接続 ID: ${clientId.replace(/[^A-Za-z0-9_-]/g, '')}</p><form method="post"><label>接続用キー <input name="key" type="password" required></label><button>許可する</button></form></html>`);
       return;
     }
     const supplied = req.body?.key;

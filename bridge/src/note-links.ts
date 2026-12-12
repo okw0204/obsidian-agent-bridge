@@ -46,7 +46,9 @@ function resolve(source: string, rawTarget: string, wiki: boolean, visible: Read
     return visible.has(relative) ? relative : undefined;
   }
   if (target.includes('/')) {
-    const path = posix.normalize(target.startsWith('/') ? target.slice(1) : target);
+    const rooted = target.startsWith('/');
+    if (!wiki && !rooted && visible.has(relative)) return relative;
+    const path = posix.normalize(rooted ? target.slice(1) : target);
     return visible.has(path) ? path : undefined;
   }
   if (visible.has(relative)) return relative;

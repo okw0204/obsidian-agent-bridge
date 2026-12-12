@@ -19,6 +19,8 @@ const missingPath = 'Notes/Missing.md';
 const symlinkPath = 'Notes/Link.md';
 const relatedPath = 'Archive/関連 ノート.md';
 const markdownTargets = [relatedPath, `../${relatedPath}`, '関連 ノート.md'];
+const nestedLink = 'Sub/Target.md';
+const nestedPath = `Notes/${nestedLink}`;
 const unlinkedPath = 'Archive/Code.md';
 const relatedText = '# 見出し\n\n共有する本文。\n';
 const privateText = 'exclusive secret marker';
@@ -238,6 +240,24 @@ test('Link discovery limits full-note parsing without disabling ranged reads', a
   });
 });
 
+test('Markdown subdirectory links support source-relative and vault-root paths', async t => {
+  const { get, publish } = await fixture(t, false, [nestedPath, nestedLink]);
+  await publish(nestedPath, 'Source-relative note.\n');
+  const links = () => get('/api/note/links', { path: livePath });
+  const commit = await publish(livePath, `[Target](${nestedLink})\n`);
+  assert.deepEqual(await links(), { status: 200, body: { commit, paths: [nestedPath] } });
+
+  const withRoot = await publish(nestedLink, 'Vault-root note.\n');
+  assert.deepEqual(await links(), { status: 200, body: { commit: withRoot, paths: [nestedPath] } });
+  const rooted = await publish(livePath, `[Target](/${nestedLink})\n`);
+  assert.deepEqual(await links(), { status: 200, body: { commit: rooted, paths: [nestedLink] } });
+  const explicit = await publish(livePath, `[Target](./${nestedLink})\n`);
+  assert.deepEqual(await links(), { status: 200, body: { commit: explicit, paths: [nestedPath] } });
+  await publish(livePath, `[[${nestedLink}]]\n`);
+  const withoutRoot = await publish(nestedLink);
+  assert.deepEqual(await links(), { status: 200, body: { commit: withoutRoot, paths: [] } });
+});
+
 test('Folder-qualified links never substitute a note at a different path', async t => {
   const { get, publish } = await fixture(t, false, [archivedPrivatePath]);
   await publish(archivedPrivatePath, 'Unrelated archive copy.\n');
@@ -328,7 +348,7 @@ test('Link discovery works when the excluded note body is unavailable', async t 
 });
 
 test('ChatGPT reads the Muse view and OAuth survives restart and revocation', async t => {
-  const { baseUrl, chatgpt, get, getNote, publish, restart } = await fixture(t, true, [archivedPrivatePath]);
+  const { baseUrl, chatgpt, get, getNote, publish, restart } = await fixture(t, true, [archivedPrivatePath, nestedPath]);
   const resource = `${baseUrl}/mcp`;
   const request = (path, options = {}) => fetch(new URL(path, baseUrl), {
     redirect: 'manual', signal: AbortSignal.timeout(4000), ...options,
@@ -429,6 +449,11 @@ test('ChatGPT reads the Muse view and OAuth survives restart and revocation', as
     });
   }
   await publish(archivedPrivatePath, 'Unrelated archive copy.\n');
+  await publish(nestedPath, 'Source-relative note.\n');
+  const nested = await publish(livePath, `[Target](${nestedLink})\n`);
+  assert.deepEqual(await call('list_note_links', { path: livePath }), {
+    isError: false, body: { commit: nested, paths: [nestedPath] },
+  });
   const linkedPrivate = await publish(livePath, '[[Notes/Private]]\n');
   assert.deepEqual(await call('list_note_links', { path: livePath }), {
     isError: false, body: { commit: linkedPrivate, paths: [] },

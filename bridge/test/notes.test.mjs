@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { createApp } from '../dist/app.js';
 
@@ -14,13 +14,34 @@ const museToken = 'local-acceptance-test-token-not-a-secret';
 const livePath = 'Notes/共有🚲.md';
 const largePath = 'Notes/Large.md';
 const invisiblePath = 'Notes/Private.md';
+const archivedPrivatePath = 'Archive/Notes/Private.md';
 const missingPath = 'Notes/Missing.md';
 const symlinkPath = 'Notes/Link.md';
+const relatedPath = 'Archive/関連 ノート.md';
+const markdownTargets = [relatedPath, `../${relatedPath}`, '関連 ノート.md'];
+const nestedLink = 'Sub/Target.md';
+const nestedPath = `Notes/${nestedLink}`;
+const unlinkedPath = 'Archive/Code.md';
+const relatedText = '# 見出し\n\n共有する本文。\n';
+const privateText = 'exclusive secret marker';
 const initialText = '# 共有ノート\n';
-// Its string length fits the whole-note limit, but its UTF-8 byte length does not.
-const largeNote = Buffer.from('---\r\nstatus: test\r\n---\r\n# π🚲\\\r\n'.padEnd(262_144, 'x'));
+const liveWithLinks = `${initialText}
+[[Large|本文]] ![[Large#π]] [関連](../Archive/${encodeURIComponent('関連 ノート')}.md#heading)
+[[関連 ノート#見出し]] [参照形式][related] [[Private|非公開]] [[Missing]] [[Link]]
+[見えない](./Private.md) [外部](https://example.invalid/Archive/Code.md)
+\`[[Code]]\` \\[[Code]] <!-- [[Code]] -->
 
-async function fixture(t, chatgptEnabled = false) {
+\`\`\`md
+[[Code]]
+\`\`\`
+
+[related]: </Archive/関連 ノート.md#heading>
+`;
+// Its string length fits the whole-note limit, but its UTF-8 byte length does not.
+const tail = '\r\nLate Search Needle\r\n';
+const largeNote = Buffer.from('---\r\nstatus: test\r\n---\r\n# π🚲\\\r\n'.padEnd(262_144 - tail.length, 'x') + tail);
+
+async function fixture(t, chatgptEnabled = false, extraPaths = []) {
   const root = await mkdtemp(join(tmpdir(), 'muse-notes-'));
   let server;
   t.after(async () => {
@@ -49,14 +70,19 @@ async function fixture(t, chatgptEnabled = false) {
   git(root, 'init', '--quiet', '--bare', '--initial-branch', 'main', remote);
   git(work, 'remote', 'add', 'origin', remote);
   await mkdir(join(work, 'Notes'));
+  await mkdir(join(work, 'Archive'));
   await writeFile(join(work, livePath), initialText);
   await writeFile(join(work, largePath), largeNote);
-  await writeFile(join(work, invisiblePath), '# Not available to Muse\n');
+  await writeFile(join(work, invisiblePath), privateText);
+  await writeFile(join(work, relatedPath), relatedText);
+  await writeFile(join(work, unlinkedPath), 'Only literal examples mention this note.');
   await symlink('Private.md', join(work, symlinkPath));
   const initialCommit = commitWork('Publish initial notes');
   // Only the configured branch advances, not the remote's default branch.
   git(work, 'push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`, 'HEAD:refs/heads/main');
-  git(root, 'clone', '--quiet', '--bare', '--no-local', '--origin', 'origin', '--branch', branch, remote, repo);
+  git(root, 'init', '--quiet', '--bare', repo);
+  git(repo, 'remote', 'add', 'origin', remote);
+  git(repo, '-c', 'fetch.unpackLimit=1000', 'fetch', '--quiet', 'origin', branch);
 
   server = createServer();
   const listening = once(server, 'listening');
@@ -67,7 +93,7 @@ async function fixture(t, chatgptEnabled = false) {
   const chatgpt = chatgptEnabled ? { origin: baseUrl, database: join(root, 'oauth.sqlite'),
     connectionKey: 'b'.repeat(64), redirectUri: `${baseUrl}/client-callback` } : undefined;
   const app = () => createApp({
-    repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath], museToken, chatgpt,
+    repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath, unlinkedPath, relatedPath, ...extraPaths], museToken, chatgpt,
   });
   server.on('request', app());
 
@@ -81,26 +107,33 @@ async function fixture(t, chatgptEnabled = false) {
       server.listen(port, '127.0.0.1');
       await ready;
     },
-    async getNote(path, { token = museToken, range = {} } = {}) {
-      const url = new URL('/api/note', baseUrl);
-      url.searchParams.set('path', path);
-      for (const [key, value] of Object.entries(range)) url.searchParams.set(key, value);
-      const headers = { connection: 'close', ...(token === null ? {} : { authorization: `Bearer ${token}` }) };
-      const response = await fetch(url, { headers, signal: AbortSignal.timeout(5_000) });
-      return {
-        status: response.status,
-        body: response.ok ? await response.json() : await response.text(),
-      };
-    },
+    getNote: (path, { range = {}, ...options } = {}) => get('/api/note', { path, ...range }, options),
+    get,
     async publish(path, text) {
       if (text === undefined) await rm(join(work, path));
-      else await writeFile(join(work, path), text);
+      else {
+        const file = join(work, path);
+        await mkdir(dirname(file), { recursive: true });
+        await writeFile(file, text);
+      }
       const commit = commitWork('Update shared note');
       git(work, 'push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`);
       return commit;
     },
     disconnectRemote: () => rename(remote, join(root, 'disconnected.git')),
+    excludedBlob() {
+      const oid = git(work, 'rev-parse', `HEAD:${invisiblePath}`);
+      return join(repo, 'objects', oid.slice(0, 2), oid.slice(2));
+    },
   };
+
+  async function get(route, params = {}, { token = museToken } = {}) {
+    const url = new URL(route, baseUrl);
+    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+    const headers = { connection: 'close', ...(token === null ? {} : { authorization: `Bearer ${token}` }) };
+    const response = await fetch(url, { headers, signal: AbortSignal.timeout(5_000) });
+    return { status: response.status, body: response.ok ? await response.json() : await response.text() };
+  }
 }
 
 function fullNote(commit, text) {
@@ -173,8 +206,149 @@ test('Muse can read byte ranges of a note too large to read whole', async t => {
   assert.equal((await getNote(largePath)).status, 404);
 });
 
+test('Muse discovers and opens a note with Unicode line separators in its name', async t => {
+  const path = 'Notes/Separator\u2028and\u2029.md';
+  const { get, getNote, publish } = await fixture(t, false, [path]);
+  const text = 'A distinct searchable body.\n';
+  const commit = await publish(path, text);
+
+  assert.ok((await get('/api/notes')).body.paths.includes(path));
+  const search = await get('/api/notes/search', { q: 'searchable body' });
+  assert.deepEqual(search, { status: 200, body: { commit, paths: [path] } });
+  assert.deepEqual(await getNote(search.body.paths[0]), {
+    status: 200, body: { path, commit, totalBytes: Buffer.byteLength(text), text },
+  });
+});
+
+test('Link discovery limits full-note parsing without disabling ranged reads', async t => {
+  const { get, getNote, publish } = await fixture(t);
+  const maxBytes = 16 * 1024 * 1024;
+  const totalBytes = maxBytes + 1;
+  const source = Buffer.alloc(totalBytes, 'x');
+  source.write('```\n');
+  source.write('\n```\n', maxBytes - 5);
+  const links = () => get('/api/note/links', { path: livePath });
+
+  const commit = await publish(livePath, source.subarray(0, maxBytes));
+  assert.deepEqual(await links(), { status: 200, body: { commit, paths: [] } });
+  const published = await publish(livePath, source);
+  const oversized = await links();
+  assert.equal(oversized.status, 413);
+  assert.deepEqual(JSON.parse(oversized.body), { error: 'link_source_too_large', totalBytes, maxBytes });
+  assert.deepEqual(await getNote(livePath, { range: { offset: 0, limit: 4 } }), {
+    status: 200, body: { path: livePath, commit: published, totalBytes, offset: 0, encoding: 'base64', data: 'YGBgCg==' },
+  });
+});
+
+test('Markdown subdirectory links support source-relative and vault-root paths', async t => {
+  const { get, publish } = await fixture(t, false, [nestedPath, nestedLink]);
+  await publish(nestedPath, 'Source-relative note.\n');
+  const links = () => get('/api/note/links', { path: livePath });
+  const commit = await publish(livePath, `[Target](${nestedLink})\n`);
+  assert.deepEqual(await links(), { status: 200, body: { commit, paths: [nestedPath] } });
+
+  const withRoot = await publish(nestedLink, 'Vault-root note.\n');
+  assert.deepEqual(await links(), { status: 200, body: { commit: withRoot, paths: [nestedPath] } });
+  const rooted = await publish(livePath, `[Target](/${nestedLink})\n`);
+  assert.deepEqual(await links(), { status: 200, body: { commit: rooted, paths: [nestedLink] } });
+  const explicit = await publish(livePath, `[Target](./${nestedLink})\n`);
+  assert.deepEqual(await links(), { status: 200, body: { commit: explicit, paths: [nestedPath] } });
+  await publish(livePath, `[[${nestedLink}]]\n`);
+  const withoutRoot = await publish(nestedLink);
+  assert.deepEqual(await links(), { status: 200, body: { commit: withoutRoot, paths: [] } });
+});
+
+test('Folder-qualified links never substitute a note at a different path', async t => {
+  const { get, publish } = await fixture(t, false, [archivedPrivatePath]);
+  await publish(archivedPrivatePath, 'Unrelated archive copy.\n');
+  const commit = await publish(livePath, '[[Notes/Private]] [Private](Notes/Private.md)\n');
+  const links = () => get('/api/note/links', { path: livePath });
+  const withExcluded = await links();
+  const removed = await publish(invisiblePath);
+  const withMissing = await links();
+
+  assert.deepEqual(withExcluded, { status: 200, body: { commit, paths: [] } });
+  assert.deepEqual(withMissing, { status: 200, body: { commit: removed, paths: [] } });
+});
+
+test('Links honor Obsidian shortest paths, comments and explicit attachments', async t => {
+  const attachmentLookalike = 'Notes/Report.pdf.md';
+  const dottedNote = 'Notes/Version 1.2.md';
+  const { get, publish } = await fixture(t, false, [attachmentLookalike, dottedNote]);
+  await publish(attachmentLookalike, 'Note, not the PDF.\n');
+  await publish('Notes/Report.pdf', '%PDF-1.7\n');
+  await publish(dottedNote, 'Version notes.\n');
+
+  for (const [label, source, paths] of [
+    ['shortest Markdown path', '[関連](関連%20ノート.md)', [relatedPath]],
+    ['inline and multiline comments', 'Visible %% [[Code]] %% [[Large]]\n\n%%\n\n# [[Code]]\n\n%%\n', [largePath]],
+    ['explicit attachment and dotted note', '![[Report.pdf]] [PDF](Report.pdf) [[Version 1.2]]', [dottedNote]],
+  ]) {
+    await t.test(label, async () => {
+      const commit = await publish(livePath, `${source}\n`);
+      assert.deepEqual(await get('/api/note/links', { path: livePath }), { status: 200, body: { commit, paths } });
+    });
+  }
+});
+
+test('Muse lists, searches and follows links without exposing excluded targets', async t => {
+  const { get, getNote, initialCommit, publish, disconnectRemote } = await fixture(t);
+  const listed = (commit, paths) => ({ status: 200, body: { commit, paths } });
+  const list = '/api/notes', search = '/api/notes/search', links = '/api/note/links';
+  for (const route of [list, search, links]) assert.equal((await get(route, {}, { token: null })).status, 401);
+  const listing = await get(list);
+  assert.deepEqual(listing, listed(initialCommit, [unlinkedPath, relatedPath, largePath, livePath]));
+  const found = await get(search, { q: '共有🚲' });
+  assert.deepEqual(found, listed(initialCommit, [livePath]));
+  assert.deepEqual(await getNote(listing.body.paths.at(-1)), fullNote(initialCommit, initialText));
+  assert.deepEqual(await getNote(found.body.paths[0]), fullNote(initialCommit, initialText));
+  assert.deepEqual(await get(search, { q: 'late search needle' }), listed(initialCommit, [largePath]));
+  for (const q of ['Private', privateText, '.*']) assert.deepEqual(await get(search, { q }), listed(initialCommit, []));
+  assert.deepEqual(await get(search, { q: '\nPrivate' }), { status: 400, body: '{"error":"invalid_query"}' });
+
+  const commit = await publish(livePath, liveWithLinks);
+  const targets = await get(links, { path: livePath });
+  assert.deepEqual(targets, listed(commit, [relatedPath, largePath]));
+  const [related] = targets.body.paths;
+  assert.deepEqual((await getNote(related)).body, {
+    path: relatedPath, commit, totalBytes: Buffer.byteLength(relatedText), text: relatedText,
+  });
+  for (const target of markdownTargets) {
+    const markdownOnly = await publish(livePath, `[関連](${encodeURI(target)}#heading)\n`);
+    assert.deepEqual(await get(links, { path: livePath }), listed(markdownOnly, [relatedPath]));
+  }
+  const wikiOnly = await publish(livePath, '[[関連 ノート#^block-id]]\n');
+  assert.deepEqual(await get(links, { path: livePath }), listed(wikiOnly, [relatedPath]));
+  for (const path of [invisiblePath, missingPath, symlinkPath]) {
+    assert.deepEqual(await get(links, { path }), { status: 404, body: '{"error":"not_found"}' });
+  }
+  const removed = await publish(relatedPath);
+  assert.deepEqual(await get(links, { path: livePath }), listed(removed, []));
+  assert.deepEqual(await get(search, { q: '共有する本文' }), listed(removed, []));
+  await disconnectRemote();
+  for (const [route, params] of [[list], [search, { q: 'Large' }], [links, { path: livePath }]]) {
+    assert.deepEqual(await get(route, params), { status: 503, body: '{"error":"shared_state_unavailable"}' });
+  }
+});
+
+test('Link discovery works when the excluded note body is unavailable', async t => {
+  const { get, publish, excludedBlob } = await fixture(t);
+  const commit = await publish(livePath, '[[Private]] [[Large]]\n');
+  // Fetch the latest commit, then remove only the excluded note's blob from the test repository.
+  assert.equal((await get('/api/notes')).body.commit, commit);
+  const blob = excludedBlob();
+  await rm(blob);
+  assert.deepEqual(await get('/api/note/links', { path: livePath }), {
+    status: 200, body: { commit, paths: [largePath] },
+  });
+  assert.deepEqual(await get('/api/notes/search', { q: privateText }), {
+    status: 200, body: { commit, paths: [] },
+  });
+  await assert.rejects(access(blob), { code: 'ENOENT' });
+});
+
 test('ChatGPT reads the Muse view and OAuth survives restart and revocation', async t => {
-  const { baseUrl, chatgpt, getNote, restart } = await fixture(t, true);
+  const { baseUrl, chatgpt, get, getNote, publish, restart } = await fixture(t, true, [archivedPrivatePath, nestedPath]);
   const resource = `${baseUrl}/mcp`;
   const request = (path, options = {}) => fetch(new URL(path, baseUrl), {
     redirect: 'manual', signal: AbortSignal.timeout(4000), ...options,
@@ -240,11 +414,13 @@ test('ChatGPT reads the Muse view and OAuth survives restart and revocation', as
   const tokens = await issued.json();
   assert.ok(tokens.refresh_token);
   const { keys } = await (await request(discovery.jwks_uri)).json();
-  const result = async (token, path, range = {}) => {
-    const call = await mcp(token, 'tools/call', { name: 'read_note', arguments: { path, ...range } });
+  const tool = async (token, name, args) => {
+    const call = await mcp(token, 'tools/call', { name, arguments: args });
     assert.equal(call.status, 200, await call.clone().text());
-    return JSON.parse((await call.json()).result.content[0].text);
+    const { result } = await call.json();
+    return { isError: result.isError, body: JSON.parse(result.content[0].text) };
   };
+  const result = async (token, path, range = {}) => (await tool(token, 'read_note', { path, ...range })).body;
   assert.deepEqual(await result(tokens.access_token, livePath), (await getNote(livePath)).body);
   const range = { offset: 0, limit: 29 };
   assert.deepEqual(await result(tokens.access_token, largePath, range), (await getNote(largePath, { range })).body);
@@ -252,7 +428,43 @@ test('ChatGPT reads the Muse view and OAuth survives restart and revocation', as
   assert.deepEqual(await result(tokens.access_token, symlinkPath), { error: 'not_found' });
   assert.equal((await getNote(livePath, { token: tokens.access_token })).status, 401);
   const tools = await (await mcp(tokens.access_token, 'tools/list')).json();
-  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['read_note']);
+  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['read_note', 'list_notes', 'search_notes', 'list_note_links']);
+  const call = (name, args = {}) => tool(tokens.access_token, name, args);
+  const { body: listing } = await call('list_notes');
+  assert.deepEqual(listing, (await get('/api/notes')).body);
+  assert.equal((await result(tokens.access_token, listing.paths.find(path => path === livePath))).text, initialText);
+  const { body: match } = await call('search_notes', { q: '共有する本文' });
+  assert.deepEqual(match.paths, [relatedPath]);
+  assert.equal((await result(tokens.access_token, match.paths[0])).text, relatedText);
+  for (const q of ['Private', privateText]) assert.deepEqual((await call('search_notes', { q })).body.paths, []);
+  await publish(livePath, liveWithLinks);
+  const targets = await call('list_note_links', { path: livePath });
+  assert.deepEqual(targets, { isError: false, body: (await get('/api/note/links', { path: livePath })).body });
+  assert.deepEqual(targets.body.paths, [relatedPath, largePath]);
+  assert.equal((await result(tokens.access_token, targets.body.paths[0])).text, relatedText);
+  for (const target of markdownTargets) {
+    const commit = await publish(livePath, `[関連](${encodeURI(target)}#heading)\n`);
+    assert.deepEqual(await call('list_note_links', { path: livePath }), {
+      isError: false, body: { commit, paths: [relatedPath] },
+    });
+  }
+  await publish(archivedPrivatePath, 'Unrelated archive copy.\n');
+  await publish(nestedPath, 'Source-relative note.\n');
+  const nested = await publish(livePath, `[Target](${nestedLink})\n`);
+  assert.deepEqual(await call('list_note_links', { path: livePath }), {
+    isError: false, body: { commit: nested, paths: [nestedPath] },
+  });
+  const linkedPrivate = await publish(livePath, '[[Notes/Private]]\n');
+  assert.deepEqual(await call('list_note_links', { path: livePath }), {
+    isError: false, body: { commit: linkedPrivate, paths: [] },
+  });
+  const removedPrivate = await publish(invisiblePath);
+  assert.deepEqual(await call('list_note_links', { path: livePath }), {
+    isError: false, body: { commit: removedPrivate, paths: [] },
+  });
+  for (const path of [invisiblePath, missingPath, symlinkPath]) {
+    assert.deepEqual(await call('list_note_links', { path }), { isError: true, body: { error: 'not_found' } });
+  }
   await restart();
   assert.deepEqual((await (await request(discovery.jwks_uri)).json()).keys, keys);
   assert.deepEqual(await result(tokens.access_token, livePath), (await getNote(livePath)).body);

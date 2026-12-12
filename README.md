@@ -26,6 +26,18 @@ Node.js 26 と Git が必要。`bridge/` で `npm ci` と `npm run build` を実
 2. 2 回目以降は最初の `commit` を指定し、復号したバイト数だけ `offset` を進める。`409 revision_changed` が返ったら途中までのデータを破棄し、最初から読み直す。
 3. `totalBytes` に達したらバイト列を連結し、UTF-8 として読み取る。文字の途中で分割されることがあるため、範囲ごとに文字列へ変換しない。
 
+## ノートを探す
+
+REST API には本文の取得と同じ Bearer キーを使う。各操作は参照可能なノートのパス `paths` と `commit` を返す。返されたパスを本文取得の `path` に指定できる。
+
+| 操作 | REST API | MCP ツール |
+| --- | --- | --- |
+| 一覧 | `GET /api/notes` | `list_notes` |
+| パス・本文の検索 | `GET /api/notes/search?q=検索語` | `search_notes` (`q`) |
+| 関連ノートの確認 | `GET /api/note/links?path=Notes%2FExample.md` | `list_note_links` (`path`) |
+
+リンク確認では、フォルダーを指定したリンクを別の場所にある同名ノートへ置き換えない。リンク元が 16 MiB を超える場合は `link_source_too_large` を返す。本文の範囲取得は引き続き使える。
+
 ローカルの受け入れテストは `bridge/` で `npm test` を実行する。架空のノートと隔離した Git リポジトリを使用し、実 Vault や GitHub の資格情報は不要。
 
 ## ChatGPT を接続する

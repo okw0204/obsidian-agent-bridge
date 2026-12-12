@@ -19,8 +19,9 @@ function matchesImageType(bytes: Buffer, type: string) {
   switch (type) {
     case 'image/png': return bytes.length >= 57 && bytes.subarray(0, 16).toString('hex') === '89504e470d0a1a0a0000000d49484452'
       && bytes.subarray(-12).toString('hex') === '0000000049454e44ae426082';
-    case 'image/jpeg': return bytes.length > 4 && bytes.subarray(0, 3).toString('hex') === 'ffd8ff'
-      && bytes.subarray(-2).toString('hex') === 'ffd9';
+    // Motion Photo JPEGs can carry a video after the still image.
+    case 'image/jpeg': return bytes.subarray(0, 3).toString('hex') === 'ffd8ff'
+      && bytes.includes(Buffer.from('ffd9', 'hex'), 3);
     case 'image/gif': return bytes.length > 14 && /^GIF8[79]a$/.test(bytes.toString('latin1', 0, 6))
       && bytes.at(-1) === 0x3b;
     case 'image/webp': return bytes.length > 20 && bytes.toString('latin1', 0, 4) === 'RIFF'

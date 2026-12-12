@@ -43,6 +43,7 @@ const tail = '\r\nLate Search Needle\r\n';
 const largeNote = Buffer.from('---\r\nstatus: test\r\n---\r\n# π🚲\\\r\n'.padEnd(262_144 - tail.length, 'x') + tail);
 
 const imagePath = 'Notes/pixel.png';
+const jpegPath = 'Notes/motion.jpg';
 const pdfPath = 'Notes/pages.pdf';
 const hiddenImage = 'Notes/private.png';
 const linkedSymlink = 'Notes/alias.png';
@@ -124,6 +125,10 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
   if (allowedAttachments) {
     await writeFile(join(work, imagePath), png);
     await writeFile(join(work, pdfPath), twoPagePdf());
+    if (allowedAttachments.includes(jpegPath)) {
+      const jpeg = execFileSync('pdftoppm', ['-f', '1', '-l', '1', '-singlefile', '-scale-to', '1', '-jpeg', join(work, pdfPath)]);
+      await writeFile(join(work, jpegPath), Buffer.concat([jpeg, Buffer.from('motion trailer')]));
+    }
     await writeFile(join(work, hiddenImage), 'private attachment marker');
     await symlink('private.png', join(work, linkedSymlink));
     await symlink('pages.pdf', join(work, pdfSymlink));
@@ -401,13 +406,17 @@ test('Link discovery works when the excluded note body is unavailable', async t 
 });
 
 test('Muse reads only permitted images and individual PDF pages without changing shared state', async t => {
-  const { get, publish, remoteHead } = await fixture(t, false, [], [imagePath, pdfPath, linkedSymlink, pdfSymlink]);
+  const { get, publish, remoteHead } = await fixture(t, false, [], [imagePath, jpegPath, pdfPath, linkedSymlink, pdfSymlink]);
   const commit = await publish(livePath, `![[${hiddenImage}]]`);
   const read = (path, page) => get('/api/attachment', page === undefined ? { path } : { path, page });
   assert.equal((await get('/api/attachment', { path: imagePath }, { token: null })).status, 401);
   assert.deepEqual(await read(imagePath), { status: 200, body: {
     path: imagePath, commit, mimeType: 'image/png', data: png.toString('base64'),
   } });
+  const motionPhoto = await read(jpegPath);
+  assert.equal(motionPhoto.status, 200);
+  assert.equal(motionPhoto.body.mimeType, 'image/jpeg');
+  assert.equal(Buffer.from(motionPhoto.body.data, 'base64').subarray(-14).toString(), 'motion trailer');
   const first = await read(pdfPath, 1);
   const second = await read(pdfPath, 2);
   for (const [page, response, color] of [[1, first, [255, 0, 0]], [2, second, [0, 0, 255]]]) {

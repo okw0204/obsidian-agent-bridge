@@ -18,8 +18,10 @@ const scope = 'notes:read';
 const accountId = 'bridge-connector-owner';
 const hash = (value: string) => createHash('sha256').update(value).digest();
 
+type NoteOperation = (input: Record<string, unknown>) => Promise<{ status: number; body: object }>;
+
 export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
-  readNote: (input: Record<string, unknown>) => Promise<{ status: number; body: object }>) {
+  notes: Record<'readNote' | 'listNotes' | 'searchNotes' | 'listLinks', NoteOperation>) {
   const origin = new URL(config.origin);
   const redirect = new URL(config.redirectUri);
   const loopback = (url: URL) => url.protocol === 'http:' && url.hostname === '127.0.0.1';
@@ -114,16 +116,21 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
       return;
     }
     const server = new McpServer({ name: 'obsidian-agent-bridge', version: '0.1.0' });
-    server.registerTool('read_note', {
-      title: 'ノートを読む',
-      description: '許可された Markdown を読む。分割時は offset=0 と limit から始め、以降は同じ commit を指定する。data は Base64。',
-      inputSchema: z.strictObject({ path: z.string(), offset: z.number().int().nonnegative().optional(),
-        limit: z.number().int().positive().optional(), commit: z.string().optional() }),
-      annotations: { readOnlyHint: true },
-    }, async input => {
-      const { status, body } = await readNote(input);
-      return { isError: status !== 200, content: [{ type: 'text', text: JSON.stringify(body) }] };
-    });
+    const register = (name: string, title: string, description: string, inputSchema: z.ZodObject, run: NoteOperation) => {
+      server.registerTool(name, { title, description, inputSchema, annotations: { readOnlyHint: true } }, async input => {
+        const { status, body } = await run(input);
+        return { isError: status !== 200, content: [{ type: 'text', text: JSON.stringify(body) }] };
+      });
+    };
+    register('read_note', 'ノートを読む', '許可された Markdown を読む。分割時は offset=0 と limit から始め、以降は同じ commit を指定する。data は Base64。',
+      z.strictObject({ path: z.string(), offset: z.number().int().nonnegative().optional(),
+        limit: z.number().int().positive().optional(), commit: z.string().optional() }), notes.readNote);
+    register('list_notes', 'ノートの一覧', '読めるノートのパスを一覧にする。返されたパスを read_note に渡せる。',
+      z.strictObject({}), notes.listNotes);
+    register('search_notes', 'ノートを検索', '大文字小文字を区別せず、パスまたは本文を文字列で検索する。結果は read_note に渡せるパスの一覧。',
+      z.strictObject({ q: z.string() }), notes.searchNotes);
+    register('list_note_links', '関連ノートの一覧', '指定ノートからたどれるノートのパスを返す。返されたパスを read_note に渡せる。',
+      z.strictObject({ path: z.string() }), notes.listLinks);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => { void server.close().catch(() => {}); });
     await server.connect(transport);

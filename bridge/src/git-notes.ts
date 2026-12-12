@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { promisify } from 'node:util';
 
 export const MAX_READ_BYTES = 256 * 1024;
+export const MAX_LINK_SOURCE_BYTES = 16 * 1024 * 1024;
 const exec = promisify(execFile);
 const ref = 'refs/bridge/shared';
 const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1' };
@@ -13,8 +14,26 @@ export class NoteReadError extends Error {
   }
 }
 
+export type ByteRange = { offset: number; limit: number; commit?: string };
+
+export interface NoteSnapshot {
+  commit: string;
+  entries(paths: readonly string[]): Promise<Map<string, string>>;
+  read(path: string, range?: ByteRange): Promise<{ bytes: Buffer; totalBytes: number }>;
+  search(paths: readonly string[], query: string): Promise<Set<string>>;
+  readForLinks(oid: string): Promise<{ totalBytes: number; bytes?: Buffer }>;
+}
+
 export function gitNotes(cwd: string, branch: string) {
-  const git = async (...args: string[]) => (await exec('git', args, { cwd, env, timeout: 15_000 })).stdout.trim();
+  async function runGit(args: string[], allowNoMatch = false) {
+    try {
+      return (await exec('git', args, { cwd, env, timeout: 15_000 })).stdout;
+    } catch (error) {
+      if (allowNoMatch && error instanceof Error && 'code' in error && error.code === 1) return '';
+      throw new NoteReadError(503);
+    }
+  }
+  const git = async (...args: string[]) => (await runGit(args)).trim();
   const source = `refs/heads/${branch}`;
   let active: Promise<string> | undefined;
   let queued: Promise<string> | undefined;
@@ -63,23 +82,55 @@ export function gitNotes(cwd: string, branch: string) {
     return result;
   }
 
-  return async (path: string, range?: { offset: number; limit: number; commit?: string }) => {
-    try {
-      const commit = await latest();
-      if (range?.commit !== undefined && range.commit !== commit) throw new NoteReadError(409);
-      const entry = await git('--literal-pathspecs', 'ls-tree', '--full-tree', commit, '--', path);
-      const oid = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(entry)?.[1];
-      if (!oid) throw new NoteReadError(404);
-      const totalBytes = Number(await git('cat-file', '-s', oid));
-      if (!Number.isSafeInteger(totalBytes) || totalBytes < 0) throw new NoteReadError(503);
-      if (!range && totalBytes > MAX_READ_BYTES) throw new NoteReadError(413, totalBytes);
-      const offset = range?.offset ?? 0;
-      if (offset > totalBytes) throw new NoteReadError(416);
-      const bytes = await blobRange(oid, offset, Math.min(range?.limit ?? totalBytes, totalBytes - offset));
-      return { bytes, commit, totalBytes };
-    } catch (error) {
-      if (error instanceof NoteReadError) throw error;
-      throw new NoteReadError(503);
-    }
+  const size = async (oid: string) => {
+    const length = Number(await git('cat-file', '-s', oid));
+    if (!Number.isSafeInteger(length) || length < 0) throw new NoteReadError(503);
+    return length;
+  };
+
+  return async (): Promise<NoteSnapshot> => {
+    const commit = await latest();
+    const entries = async (paths: readonly string[]) => {
+      const found = new Map<string, string>();
+      if (paths.length === 0) return found;
+      const stdout = await runGit(['--literal-pathspecs', 'ls-tree', '--full-tree', '-z', commit, '--', ...paths]);
+      for (const entry of stdout.split('\0')) {
+        const match = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(entry);
+        if (match) found.set(entry.slice(match[0].length), match[1]);
+      }
+      return found;
+    };
+
+    return {
+      commit,
+      entries,
+      async read(path, range) {
+        if (range?.commit !== undefined && range.commit !== commit) throw new NoteReadError(409);
+        const oid = (await entries([path])).get(path);
+        if (!oid) throw new NoteReadError(404);
+        const totalBytes = await size(oid);
+        if (!range && totalBytes > MAX_READ_BYTES) throw new NoteReadError(413, totalBytes);
+        const offset = range?.offset ?? 0;
+        if (offset > totalBytes) throw new NoteReadError(416);
+        const bytes = await blobRange(oid, offset, Math.min(range?.limit ?? totalBytes, totalBytes - offset));
+        return { bytes, totalBytes };
+      },
+      async search(paths, query) {
+        const matches = new Set<string>();
+        if (paths.length === 0) return matches;
+        const stdout = await runGit(['--literal-pathspecs', 'grep', '--no-textconv',
+          '-a', '-l', '-z', '-i', '-F', '-e', query, commit, '--', ...paths], true);
+        const prefix = `${commit}:`;
+        for (const record of stdout.split('\0')) {
+          if (record.startsWith(prefix)) matches.add(record.slice(prefix.length));
+        }
+        return matches;
+      },
+      async readForLinks(oid) {
+        const totalBytes = await size(oid);
+        if (totalBytes > MAX_LINK_SOURCE_BYTES) return { totalBytes };
+        return { totalBytes, bytes: await blobRange(oid, 0, totalBytes) };
+      },
+    };
   };
 }

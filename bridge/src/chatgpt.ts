@@ -6,6 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import { oauthStore } from './oauth-store.js';
+import { editSchema } from './note-edits.js';
 
 export interface ChatGPTConfig {
   origin: string;
@@ -15,13 +16,16 @@ export interface ChatGPTConfig {
 }
 
 const scope = 'notes:read';
+const writeScope = 'notes:write';
 const accountId = 'bridge-connector-owner';
 const hash = (value: string) => createHash('sha256').update(value).digest();
 
 type NoteOperation = (input: Record<string, unknown>) => Promise<{ status: number; body: object }>;
 
 export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
-  notes: Record<'readNote' | 'listNotes' | 'searchNotes' | 'listLinks' | 'readAttachment', NoteOperation>) {
+  notes: Record<'readNote' | 'listNotes' | 'searchNotes' | 'listLinks' | 'readAttachment', NoteOperation>,
+  edit?: NoteOperation) {
+  const scopes = edit ? [scope, writeScope] : [scope];
   const origin = new URL(config.origin);
   const redirect = new URL(config.redirectUri);
   const loopback = (url: URL) => url.protocol === 'http:' && url.hostname === '127.0.0.1';
@@ -63,7 +67,7 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
         useGrantedResource: () => true,
         getResourceServerInfo(_ctx, target) {
           if (target !== resource) throw new errors.InvalidTarget();
-          return { audience: resource, scope };
+          return { audience: resource, scope: scopes.join(' ') };
         },
       },
     },
@@ -76,12 +80,12 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
   provider.use(async (ctx, next) => {
     await next();
     if (ctx.path.startsWith('/.well-known/') && ctx.body && typeof ctx.body === 'object') {
-      Object.assign(ctx.body, { scopes_supported: [scope] });
+      Object.assign(ctx.body, { scopes_supported: scopes });
     }
   });
 
   app.get(['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'], (_req, res) => {
-    res.json({ resource, authorization_servers: [origin.origin], scopes_supported: [scope], bearer_methods_supported: ['header'] });
+    res.json({ resource, authorization_servers: [origin.origin], scopes_supported: scopes, bearer_methods_supported: ['header'] });
   });
   const interaction: express.RequestHandler = async (req, res) => {
     res.set('Content-Security-Policy', "default-src 'none'; form-action 'self'; frame-ancestors 'none'");
@@ -91,14 +95,15 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
     const clientId = details?.params.client_id;
     if (!details || details.uid !== req.params.uid || typeof clientId !== 'string' || state.isRevoked(clientId)
       || details.params.redirect_uri !== config.redirectUri) { res.sendStatus(403); return; }
+    const canWrite = edit && typeof details.params.scope === 'string' && details.params.scope.split(' ').includes(writeScope);
     if (req.method === 'GET') {
-      res.type('html').send(`<!doctype html><html lang="ja"><meta charset="utf-8"><title>ChatGPT 接続</title><h1>ChatGPT にノートと添付ファイルの読み取りを許可</h1><p>接続 ID: ${clientId.replace(/[^A-Za-z0-9_-]/g, '')}</p><form method="post"><label>接続用キー <input name="key" type="password" required></label><button>許可する</button></form></html>`);
+      res.type('html').send(`<!doctype html><html lang="ja"><meta charset="utf-8"><title>ChatGPT 接続</title><h1>ChatGPT にノートと添付ファイルの読み取りを許可${canWrite ? '（ノートの通常編集も許可）' : ''}</h1><p>接続 ID: ${clientId.replace(/[^A-Za-z0-9_-]/g, '')}</p><form method="post"><label>接続用キー <input name="key" type="password" required></label><button>許可する</button></form></html>`);
       return;
     }
     const supplied = req.body?.key;
     if (typeof supplied !== 'string' || !timingSafeEqual(key, hash(supplied))) { res.sendStatus(401); return; }
     const grant = new provider.Grant({ accountId, clientId });
-    grant.addResourceScope(resource, scope);
+    grant.addResourceScope(resource, canWrite ? scopes.join(' ') : scope);
     await provider.interactionFinished(req, res, {
       login: { accountId }, consent: { grantId: await grant.save() },
     }, { mergeWithLastSubmission: false });
@@ -112,7 +117,7 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
     const token = bearer ? await provider.AccessToken.find(bearer).catch(() => undefined) : undefined;
     if (!token || token.accountId !== accountId || !token.clientId || state.isRevoked(token.clientId)
       || ![token.aud].flat().includes(resource) || !token.scope?.split(' ').includes(scope)) {
-      res.set('WWW-Authenticate', `Bearer resource_metadata="${metadata}", scope="${scope}"`).sendStatus(401);
+      res.set('WWW-Authenticate', `Bearer resource_metadata="${metadata}", scope="${scopes.join(' ')}"`).sendStatus(401);
       return;
     }
     const server = new McpServer({ name: 'obsidian-agent-bridge', version: '0.1.0' });
@@ -148,6 +153,16 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
       }
       return { isError: true, content: [{ type: 'text', text: JSON.stringify(body) }] };
     });
+    if (edit && token.scope.split(' ').includes(writeScope)) {
+      server.registerTool('edit_notes', {
+        title: 'ノートを編集する',
+        description: '読み取りで得た最新 commit を指定し、作成・追記・範囲置換をまとめて保存する。置換の start/end は操作時点での UTF-8 バイト位置（開始を含み終了を含まない）。',
+        inputSchema: editSchema,
+      }, async input => {
+        const { status, body } = await edit(input);
+        return { isError: status !== 200, content: [{ type: 'text', text: JSON.stringify(body) }] };
+      });
+    }
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => { void server.close().catch(() => {}); });
     await server.connect(transport);

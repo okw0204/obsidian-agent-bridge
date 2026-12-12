@@ -4,6 +4,7 @@ import express from 'express';
 import { gitNotes, MAX_LINK_SOURCE_BYTES, MAX_READ_BYTES, NoteReadError, type ByteRange, type NoteSnapshot } from './git-notes.js';
 import { mountChatGPT, type ChatGPTConfig } from './chatgpt.js';
 import { relatedPaths } from './note-links.js';
+import { noteEdits } from './note-edits.js';
 import { attachmentType, readAttachmentImage } from './attachments.js';
 
 export interface ReadConfig {
@@ -12,7 +13,9 @@ export interface ReadConfig {
   allowedPaths: readonly string[];
   allowedAttachments?: readonly string[];
   museToken: string;
+  museWriteToken?: string;
   chatgpt?: ChatGPTConfig;
+  chatgptWrite?: boolean;
 }
 
 function safePath(value: unknown): value is string {
@@ -31,7 +34,10 @@ const tokenHash = (token: string) => createHash('sha256').update(token).digest()
 
 export function createApp(config: ReadConfig) {
   const attachmentPaths = config.allowedAttachments === undefined ? [] : config.allowedAttachments;
-  if (!config.repo || !config.branch || !/^[A-Za-z0-9._~+\/=-]{32,}$/.test(config.museToken)
+  const bearerPattern = /^[A-Za-z0-9._~+\/=-]{32,}$/;
+  if (!config.repo || !config.branch || !bearerPattern.test(config.museToken)
+    || (config.museWriteToken !== undefined && (!bearerPattern.test(config.museWriteToken)
+      || config.museWriteToken === config.museToken || config.museWriteToken === config.chatgpt?.connectionKey))
     || !Array.isArray(config.allowedPaths) || !config.allowedPaths.every(path => safePath(path) && /\.md$/i.test(path))
     || !Array.isArray(attachmentPaths) || !attachmentPaths.every(path => safePath(path) && attachmentType(path))) {
     throw new Error('読み取り設定が不正です');
@@ -41,7 +47,9 @@ export function createApp(config: ReadConfig) {
   const attachments = new Set(attachmentPaths);
   const allowedNote = (path: unknown): path is string => typeof path === 'string' && allowed.has(path);
   const key = tokenHash(config.museToken);
+  const writeKey = config.museWriteToken === undefined ? undefined : tokenHash(config.museWriteToken);
   const snapshot = gitNotes(config.repo, config.branch);
+  const edit = noteEdits(config.repo, config.branch, allowed, snapshot);
   const app = express();
   app.disable('x-powered-by');
   app.disable('etag');
@@ -133,10 +141,13 @@ export function createApp(config: ReadConfig) {
   };
   const museAuth: express.RequestHandler = (req, res, next) => {
     const token = /^Bearer ([^\s]+)$/i.exec(req.get('authorization') ?? '')?.[1];
-    if (!token || !timingSafeEqual(key, tokenHash(token))) {
+    const hash = token ? tokenHash(token) : undefined;
+    const canWrite = !!(hash && writeKey && timingSafeEqual(writeKey, hash));
+    if (!hash || (!timingSafeEqual(key, hash) && !canWrite)) {
       res.set('WWW-Authenticate', 'Bearer').status(401).json({ error: 'unauthorized' });
       return;
     }
+    res.locals.canWrite = canWrite;
     next();
   };
   for (const [route, run] of [
@@ -149,9 +160,21 @@ export function createApp(config: ReadConfig) {
       res.status(status).json(body);
     });
   }
-  if (config.chatgpt) mountChatGPT(app, config.chatgpt, { readNote, listNotes, searchNotes, listLinks, readAttachment });
+  app.post('/api/notes/edit', museAuth, (_req, res, next) => {
+    if (!res.locals.canWrite) { res.status(403).json({ error: 'write_forbidden' }); return; }
+    next();
+  }, express.json({ limit: '1mb' }), async (req, res) => {
+    const { status, body } = await edit(req.body, 'muse');
+    res.status(status).json(body);
+  });
+  if (config.chatgpt) mountChatGPT(app, config.chatgpt, { readNote, listNotes, searchNotes, listLinks, readAttachment },
+    config.chatgptWrite ? input => edit(input, 'chatgpt') : undefined);
   app.use((_req, res) => { res.status(404).json({ error: 'not_found' }); });
-  app.use((_err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (err && typeof err === 'object' && 'type' in err) {
+      if (err.type === 'entity.too.large') { res.status(413).json({ error: 'edit_too_large' }); return; }
+      if (err.type === 'entity.parse.failed') { res.status(400).json({ error: 'invalid_edit' }); return; }
+    }
     res.status(500).json({ error: 'internal_error' });
   });
   return app;

@@ -86,7 +86,8 @@ function twoPagePdf() {
   return `${pdf}xref\n0 7\n0000000000 65535 f \n${offsets.map(offset => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
 }
 
-async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttachments) {
+const museWriteToken = 'local-write-acceptance-token-not-a-secret';
+async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttachments, writable = false) {
   const root = await mkdtemp(join(tmpdir(), 'muse-notes-'));
   let server;
   t.after(async () => {
@@ -150,7 +151,7 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
     connectionKey: 'b'.repeat(64), redirectUri: `${baseUrl}/client-callback` } : undefined;
   const app = () => createApp({
     repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath, unlinkedPath, relatedPath, ...extraPaths], museToken, chatgpt,
-    allowedAttachments,
+    allowedAttachments, museWriteToken: writable ? museWriteToken : undefined, chatgptWrite: writable,
   });
   server.on('request', app());
 
@@ -178,6 +179,14 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
       return commit;
     },
     remoteHead: () => git(remote, 'rev-parse', `refs/heads/${branch}`),
+    remoteGit: (...args) => git(remote, ...args),
+    async edit(commit, operations, token = museWriteToken) {
+      const response = await fetch(`${baseUrl}/api/notes/edit`, {
+        method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ commit, operations }),
+      });
+      return { status: response.status, body: await response.json() };
+    },
     disconnectRemote: () => rename(remote, join(root, 'disconnected.git')),
     excludedBlob() {
       const oid = git(work, 'rev-parse', `HEAD:${invisiblePath}`);
@@ -193,6 +202,53 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
     return { status: response.status, body: response.ok ? await response.json() : await response.text() };
   }
 }
+
+test('Muse publishes an isolated batch and rejects stale, excluded and read-only edits', async t => {
+  const { initialCommit, edit, getNote, remoteHead, remoteGit, publish } = await fixture(t, false, [], undefined, true);
+  const operations = [
+    { op: 'create', path: missingPath, text: '# 新規\r\n\\本文\r\n' },
+    { op: 'append', path: livePath, text: '追記\n' },
+    { op: 'replace', path: largePath, start: 5, end: 17, text: 'status: 新規' },
+  ];
+  assert.equal((await edit(initialCommit, operations, museToken)).status, 403);
+  for (const path of [invisiblePath, symlinkPath]) {
+    assert.equal((await edit(initialCommit, [...operations, { op: 'create', path, text: 'no' }])).status, 404);
+    assert.equal(remoteHead(), initialCommit);
+  }
+  const latest = await publish(relatedPath, 'PC 先行更新\n');
+  assert.equal((await edit(initialCommit, operations)).status, 409);
+  const [a, b] = await Promise.all([edit(latest, operations), edit(latest, operations)]);
+  assert.deepEqual([a.status, b.status].sort(), [200, 409]);
+  const { commit, source } = (a.status === 200 ? a : b).body;
+  assert.equal(source, 'muse');
+  assert.equal(remoteHead(), commit);
+  assert.equal(remoteGit('rev-parse', `${commit}^`), latest);
+  assert.equal(remoteGit('show', `${commit}:${invisiblePath}`), privateText);
+  assert.equal(remoteGit('rev-parse', 'refs/heads/main'), initialCommit);
+  assert.deepEqual(remoteGit('diff', '--name-only', '-z', latest, commit).split('\0').filter(Boolean).sort(),
+    [largePath, livePath, missingPath].sort());
+  assert.equal((await getNote(missingPath)).body.text, operations[0].text);
+  assert.equal((await getNote(livePath)).body.text, `${initialText}追記\n`);
+  const actual = execFileSync('git', ['show', `${commit}:${largePath}`], { cwd: remoteGit('rev-parse', '--absolute-git-dir') });
+  assert.deepEqual(actual, Buffer.concat([Buffer.from('---\r\nstatus: 新規'), largeNote.subarray(17)]));
+  assert.deepEqual(await edit(commit, [{ op: 'replace', path: livePath, start: 0, end: Buffer.byteLength(`${initialText}追記\n`), text: '---\nstatus: test\n---\n' }]),
+    { status: 409, body: { error: 'approval_required' } });
+  assert.equal((await edit(commit, [{ op: 'replace', path: livePath, start: 3, end: 3, text: 'no' }])).status, 416);
+  assert.equal(remoteHead(), commit);
+});
+
+test('Approval counts changed notes instead of operations', async t => {
+  const paths = Array.from({ length: 10 }, (_, i) => `Notes/batch-${i}.md`);
+  const { initialCommit, edit, getNote, remoteHead } = await fixture(t, false, paths, undefined, true);
+  const create = paths.map(path => ({ op: 'create', path, text: '# new\n' }));
+  assert.deepEqual(await edit(initialCommit, create), { status: 409, body: { error: 'approval_required' } });
+  assert.equal(remoteHead(), initialCommit);
+  const nine = await edit(initialCommit, [...create.slice(0, 9), { op: 'append', path: paths[0], text: 'more\n' }]);
+  assert.equal(nine.status, 200);
+  assert.deepEqual(nine.body.paths, paths.slice(0, 9));
+  assert.equal((await getNote(paths[0])).body.text, '# new\nmore\n');
+  assert.equal((await getNote(paths[9])).status, 404);
+});
 
 function fullNote(commit, text) {
   return { status: 200, body: { path: livePath, commit, totalBytes: Buffer.byteLength(text), text } };
@@ -440,8 +496,8 @@ test('Muse reads only permitted images and individual PDF pages without changing
   assert.deepEqual(await read(pdfPath, 1), { status: 422, body: '{"error":"pdf_page_unavailable"}' });
 });
 
-test('ChatGPT reads the Muse view and OAuth survives restart and revocation', async t => {
-  const { baseUrl, chatgpt, get, getNote, publish, restart } = await fixture(t, true, [archivedPrivatePath, nestedPath], [imagePath, pdfPath]);
+for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} with explicitly granted scope and OAuth survives restart and revocation`, async t => {
+  const { baseUrl, chatgpt, get, getNote, publish, restart, remoteHead } = await fixture(t, true, [archivedPrivatePath, nestedPath], [imagePath, pdfPath], true);
   const resource = `${baseUrl}/mcp`;
   const request = (path, options = {}) => fetch(new URL(path, baseUrl), {
     redirect: 'manual', signal: AbortSignal.timeout(4000), ...options,
@@ -472,7 +528,7 @@ test('ChatGPT reads the Muse view and OAuth survives restart and revocation', as
   const verifier = 'a'.repeat(43);
   const authorize = new URL(discovery.authorization_endpoint);
   authorize.search = new URLSearchParams({ client_id, response_type: 'code', redirect_uri: chatgpt.redirectUri,
-    resource, scope: 'notes:read', state: 'client-state', code_challenge_method: 'S256',
+    resource, scope: write ? 'notes:read notes:write' : 'notes:read', state: 'client-state', code_challenge_method: 'S256',
     code_challenge: createHash('sha256').update(verifier).digest('base64url') });
   const cookies = new Map();
   function remember(response) {
@@ -488,7 +544,9 @@ test('ChatGPT reads the Muse view and OAuth survives restart and revocation', as
   assert.match(interaction, /\/connect\//);
   const consentPage = await request(interaction, { headers: { cookie: cookie() } });
   assert.equal(consentPage.status, 200);
-  assert.match(await consentPage.text(), /ノートと添付ファイルの読み取りを許可/);
+  const consentText = await consentPage.text();
+  assert.match(consentText, /ノートと添付ファイルの読み取りを許可/);
+  assert.equal(consentText.includes('通常編集も許可'), write);
   const consent = key => request(interaction, { method: 'POST', headers: { origin: baseUrl, cookie: cookie() },
     body: new URLSearchParams({ key }) });
   assert.equal((await consent(museToken)).status, 401);
@@ -523,7 +581,7 @@ test('ChatGPT reads the Muse view and OAuth survives restart and revocation', as
   assert.deepEqual(await result(tokens.access_token, symlinkPath), { error: 'not_found' });
   assert.equal((await getNote(livePath, { token: tokens.access_token })).status, 401);
   const tools = await (await mcp(tokens.access_token, 'tools/list')).json();
-  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['read_note', 'list_notes', 'search_notes', 'list_note_links', 'read_attachment']);
+  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['read_note', 'list_notes', 'search_notes', 'list_note_links', 'read_attachment', ...(write ? ['edit_notes'] : [])]);
   for (const args of [{ path: imagePath }, { path: pdfPath, page: 2 }]) {
     const response = await mcp(tokens.access_token, 'tools/call', { name: 'read_attachment', arguments: args });
     const { result } = await response.json();
@@ -578,6 +636,28 @@ test('ChatGPT reads the Muse view and OAuth survives restart and revocation', as
   const refreshed = await refresh(tokens.refresh_token);
   assert.equal(refreshed.status, 200, await refreshed.clone().text());
   const next = await refreshed.json();
+  const beforeEdit = remoteHead();
+  const args = { commit: beforeEdit, operations: [
+    { op: 'append', path: livePath, text: '\r\nOAuth 追記\\\r\n' },
+    { op: 'replace', path: largePath, start: 5, end: 17, text: 'status: OAuth' },
+  ] };
+  if (write) {
+    const edited = await tool(next.access_token, 'edit_notes', args);
+    assert.deepEqual(edited, { isError: false, body: { commit: remoteHead(), paths: [largePath, livePath], source: 'chatgpt' } });
+    assert.notEqual(remoteHead(), beforeEdit);
+    const note = await result(next.access_token, livePath);
+    assert.deepEqual(note, (await getNote(livePath)).body);
+    assert.equal(note.text, '[[Notes/Private]]\n\r\nOAuth 追記\\\r\n');
+    const rangedNote = await result(next.access_token, largePath, range);
+    assert.deepEqual(rangedNote, (await getNote(largePath, { range })).body);
+    assert.equal(Buffer.from(rangedNote.data, 'base64').subarray(0, 18).toString(),
+      '---\r\nstatus: OAuth');
+  } else {
+    const call = await mcp(next.access_token, 'tools/call', { name: 'edit_notes', arguments: args });
+    const outcome = await call.json();
+    assert.ok(outcome.error || outcome.result?.isError);
+    assert.equal(remoteHead(), beforeEdit);
+  }
   execFileSync(process.execPath, ['dist/main.js', 'revoke-chatgpt', client_id], {
     env: { ...process.env, BRIDGE_CHATGPT_DATABASE: chatgpt.database },
   });

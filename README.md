@@ -1,6 +1,6 @@
 # obsidian-agent-bridge
 
-Muse と ChatGPT から、GitHub の指定ブランチにある許可済みの Markdown ノートと添付ファイルを読み取る。PC から push した変更も次の読み取りに反映する。編集は提供しない。
+Muse と ChatGPT から、GitHub の指定ブランチにある許可済みの Markdown ノートと添付ファイルを読み取る。PC から push した変更も次の読み取りに反映する。書き込みを許可した接続では、ノートの新規作成・追記・範囲置換をまとめて送信できる。
 
 ## ローカルで起動する
 
@@ -9,10 +9,11 @@ Node.js 26 と Git が必要。`bridge/` で `npm ci` と `npm run build` を実
 | 環境変数 | 値 |
 | --- | --- |
 | `BRIDGE_GIT_DIR` | Bridge 専用の bare リポジトリの絶対パス |
-| `BRIDGE_BRANCH` | 読み取るブランチ名。`refs/heads/` は含めない |
+| `BRIDGE_BRANCH` | 共有先のブランチ名。`refs/heads/` は含めない |
 | `BRIDGE_ALLOWED_NOTES` | 許可するノートのリポジトリ相対パスを並べた JSON 配列。例: `["Notes/Example.md"]` |
 | `BRIDGE_ALLOWED_ATTACHMENTS` | 許可する添付ファイルのリポジトリ相対パスを並べた JSON 配列。省略すると添付は取得できない |
-| `BRIDGE_MUSE_TOKEN` | Muse 専用の Bearer キー。`openssl rand -hex 32` などで生成する |
+| `BRIDGE_MUSE_TOKEN` | Muse の読み取り専用 Bearer キー。`openssl rand -hex 32` などで生成する |
+| `BRIDGE_MUSE_WRITE_TOKEN` | Muse の読み書き用 Bearer キー。別の値を生成する。省略すると Muse は読み取り専用 |
 | `PORT` | 待ち受けポート。省略すると `8788` |
 
 環境変数を設定して `npm start` を実行する。待ち受け先は `127.0.0.1`。Muse のキーをリポジトリへ保存しない。専用の bare リポジトリには Git の取得に伴い許可リスト外のデータも入り得るため、Muse や Obsidian の作業用コピーとして使わない。
@@ -26,6 +27,18 @@ Node.js 26 と Git が必要。`bridge/` で `npm ci` と `npm run build` を実
 1. `offset=0` と `limit`（1〜262144 バイト）を指定する。範囲の応答には `text` の代わりに Base64 形式の `data` が入る。
 2. 2 回目以降は最初の `commit` を指定し、復号したバイト数だけ `offset` を進める。`409 revision_changed` が返ったら途中までのデータを破棄し、最初から読み直す。
 3. `totalBytes` に達したらバイト列を連結し、UTF-8 として読み取る。文字の途中で分割されることがあるため、範囲ごとに文字列へ変換しない。
+
+## ノートを編集する
+
+Muse は読み書き用キーで `POST /api/notes/edit` に JSON を送る。ChatGPT は `edit_notes` に同じ引数を渡す。`origin` には指定ブランチへの通常の push を許可した Git 資格情報を設定する。AI 接続にはこの資格情報を渡さない。
+
+- `commit`: 編集前に本文取得か一覧で得た共有先の commit。
+- `operations`: `path`（許可リスト内のパス）、`text`（挿入する本文）、`op` を含む操作の配列。`op` は `create`（未作成のノートを作成）、`append`（末尾にそのまま追記）、`replace`（範囲を置換）のいずれか。
+- `replace` には `start` と `end` が必要。操作時点の本文の UTF-8 バイト位置を指定する。開始位置を含み、終了位置は含まない。`start` と `end` が等しければ挿入になる。マルチバイト文字の途中は指定できない。範囲外の Properties・改行・本文は変更しない。
+
+同じノートへの複数操作は配列順に適用する。REST のリクエストは 1 MiB まで、1 バッチは 100 操作まで。大きなノートは範囲を読み、置換する部分だけ送る。新規ノートのパスも先に許可リストへ追加する。
+
+成功時は共有先で確認した編集の `commit`、変更した `paths`、認証で決まる `source` が返る。`revision_changed` の場合は読み直して編集し直す。実際の変更が 10 ノート以上、または本文を空欄化する場合は `approval_required` を返し、送信しない。削除・移動・統合や本人承認の操作は提供しない。
 
 ## ノートを探す
 
@@ -51,7 +64,7 @@ PNG、JPEG、GIF、WebP は元の画像を返す。PDF には `page`（1 始ま�
 
 ## ChatGPT を接続する
 
-ChatGPT を使う場合は、次の環境変数をすべて設定する。設定しなければ Muse の読み取り API のみ有効になる。
+ChatGPT を使う場合は、次の環境変数のうち任意としたものを除き、すべて設定する。設定しなければ Muse の API のみ有効になる。
 
 | 環境変数 | 値 |
 | --- | --- |
@@ -59,9 +72,12 @@ ChatGPT を使う場合は、次の環境変数をすべて設定する。設定
 | `BRIDGE_CHATGPT_DATABASE` | OAuth 専用 SQLite ファイルの絶対パス。サービス利用者だけがアクセスできる永続ディレクトリに置く |
 | `BRIDGE_CHATGPT_CONNECTION_KEY` | 接続確認画面に入力する秘密値。`openssl rand -hex 32` で Muse のキーとは別に生成する |
 | `BRIDGE_CHATGPT_REDIRECT_URI` | ChatGPT が表示する OAuth コールバック URL。完全一致で許可する |
+| `BRIDGE_CHATGPT_WRITE` | 任意。`1` で書き込み用の OAuth スコープを有効にする。既定は読み取り専用 |
 
 リバースプロキシは公開オリジンのホストと HTTPS プロトコルを Bridge に渡し、外部から指定された転送ヘッダーは上書きする。ChatGPT には公開 URL の `/mcp` を登録し、接続確認画面で接続用キーを入力する。このキーは編集の承認用ログインや Git の資格情報とは別に管理する。
 
 MCP ツール `read_note` は REST API と同じ本文・commit・許可範囲を使う。範囲指定には `offset`、`limit`、`commit` を使い、エラーはツール結果に入る。
+
+編集には `notes:read notes:write` を要求して接続確認画面で許可する。既存の読み取り専用接続は自動で昇格しない。
 
 接続を失効するには、接続確認画面の接続 ID を控え、サーバーで同じ `BRIDGE_CHATGPT_DATABASE` を設定して `npm start -- revoke-chatgpt <接続ID>` を実行する。失効は Bridge の再起動後も有効で、同じ登録を再利用できない。通常の再起動ではデータベースを残す。

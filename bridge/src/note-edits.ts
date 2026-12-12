@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, constants, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -124,14 +124,19 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
           '-m', `Publish note edit (${source})`)).trim();
         if ((await snapshot()).commit !== commit) return failure(409, 'revision_changed');
         // Compare the advertised old tip, then let a normal push enforce it on the remote.
-        env.BRIDGE_PRE_PUSH = (await git('rev-parse', '--path-format=absolute', '--git-path', 'hooks/pre-push')).trimEnd();
-        await writeFile(join(work, 'pre-push'), `#!/bin/sh
+        const hooks = (await git('rev-parse', '--path-format=absolute', '--git-path', 'hooks')).trimEnd();
+        env.BRIDGE_PRE_PUSH = join(hooks, 'pre-push');
+        // Push can also update local tracking refs. Keep their configured hook in place.
+        await symlink(join(hooks, 'reference-transaction'), join(work, 'reference-transaction'));
+        const guard = join(work, 'pre-push');
+        await writeFile(guard, `#!/bin/sh
 read -r local_ref local_oid remote_ref remote_oid || exit 1
 [ "$remote_ref" = "$BRIDGE_PUSH_REF" ] && [ "$remote_oid" = "$BRIDGE_PUSH_BASE" ] || exit 1
 if [ -x "$BRIDGE_PRE_PUSH" ]; then
   printf '%s %s %s %s\\n' "$local_ref" "$local_oid" "$remote_ref" "$remote_oid" | "$BRIDGE_PRE_PUSH" "$@"
 fi
 `, { mode: 0o700, flag: 'wx' });
+        await access(guard, constants.X_OK);
         const sent = await git('-c', `core.hooksPath=${work}`, 'push', '--no-follow-tags', '--recurse-submodules=no',
           'origin', `${candidate}:${shared}`)
           .then(() => true, () => false);

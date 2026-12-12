@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { access, mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -185,6 +185,18 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
       await writeFile(wrapper, `#!/bin/sh\n${script}\n`, { mode: 0o700 });
       git(repo, 'config', 'remote.origin.receivepack', wrapper);
     },
+    async auditTrackingUpdate() {
+      await writeFile(join(repo, 'hooks', 'reference-transaction'), `#!/bin/sh
+if [ "$1" = committed ]; then
+  while read -r old new ref; do
+    if [ "$ref" = refs/remotes/origin/${branch} ]; then
+      printf '%s\\n' "$new" > tracking-update
+    fi
+  done
+fi
+`, { mode: 0o700 });
+      return async () => (await readFile(join(repo, 'tracking-update'), 'utf8')).trim();
+    },
     async postReceive(script) {
       await writeFile(join(remote, 'hooks', 'post-receive'), `#!/bin/sh\n${script}\n`, { mode: 0o700 });
     },
@@ -285,13 +297,15 @@ git update-ref "$ref" "$next" "$new"`);
 
 test('Approval counts changed notes instead of operations', async t => {
   const paths = Array.from({ length: 10 }, (_, i) => `Notes/batch-${i}.md`);
-  const { initialCommit, edit, getNote, remoteHead } = await fixture(t, false, paths, undefined, true);
+  const { initialCommit, edit, getNote, remoteHead, auditTrackingUpdate } = await fixture(t, false, paths, undefined, true);
+  const trackingUpdate = await auditTrackingUpdate();
   const create = paths.map(path => ({ op: 'create', path, text: '# new\n' }));
   assert.deepEqual(await edit(initialCommit, create), { status: 409, body: { error: 'approval_required' } });
   assert.equal(remoteHead(), initialCommit);
   const nine = await edit(initialCommit, [...create.slice(0, 9), { op: 'append', path: paths[0], text: 'more\n' }]);
   assert.equal(nine.status, 200);
   assert.deepEqual(nine.body.paths, paths.slice(0, 9));
+  assert.equal(await trackingUpdate(), nine.body.commit);
   assert.equal((await getNote(paths[0])).body.text, '# new\nmore\n');
   assert.equal((await getNote(paths[9])).status, 404);
 });

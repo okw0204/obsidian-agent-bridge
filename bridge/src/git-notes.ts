@@ -1,5 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createWriteStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 
 export const MAX_READ_BYTES = 256 * 1024;
@@ -22,6 +24,9 @@ export interface NoteSnapshot {
   read(path: string, range?: ByteRange): Promise<{ bytes: Buffer; totalBytes: number }>;
   search(paths: readonly string[], query: string): Promise<Set<string>>;
   readForLinks(oid: string): Promise<{ totalBytes: number; bytes?: Buffer }>;
+  readBlob(oid: string, offset: number, length: number): Promise<Buffer>;
+  blobSize(oid: string): Promise<number>;
+  copyBlob(oid: string, file: string): Promise<void>;
 }
 
 export function gitNotes(cwd: string, branch: string) {
@@ -58,9 +63,12 @@ export function gitNotes(cwd: string, branch: string) {
     });
   }
 
+  const streamBlob = (oid: string) => spawn('git', ['cat-file', 'blob', oid],
+    { cwd, env, stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
+
   async function blobRange(oid: string, offset: number, length: number) {
     if (length === 0) return Buffer.alloc(0);
-    const child = spawn('git', ['cat-file', 'blob', oid], { cwd, env, stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
+    const child = streamBlob(oid);
     const closed = once(child, 'close');
     const result = Buffer.alloc(length);
     let position = 0;
@@ -104,6 +112,18 @@ export function gitNotes(cwd: string, branch: string) {
     return {
       commit,
       entries,
+      readBlob: blobRange,
+      blobSize: size,
+      async copyBlob(oid, file) {
+        const child = streamBlob(oid);
+        const [closed, copied] = await Promise.allSettled([
+          once(child, 'close'),
+          pipeline(child.stdout, createWriteStream(file, { flags: 'wx', mode: 0o600 })),
+        ]);
+        if (closed.status !== 'fulfilled' || closed.value[0] !== 0 || copied.status !== 'fulfilled') {
+          throw new NoteReadError(503);
+        }
+      },
       async read(path, range) {
         if (range?.commit !== undefined && range.commit !== commit) throw new NoteReadError(409);
         const oid = (await entries([path])).get(path);

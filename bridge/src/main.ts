@@ -13,6 +13,7 @@ try {
     process.stdout.write('ChatGPT 接続を失効しました。\n');
   } else {
   const { BRIDGE_GIT_DIR: repo, BRIDGE_BRANCH: branch, BRIDGE_ALLOWED_NOTES: notes,
+    BRIDGE_ALLOWED_ATTACHMENTS: attachments = '[]',
     BRIDGE_MUSE_TOKEN: museToken, PORT = '8788' } = process.env;
   if (!repo || !isAbsolute(repo) || !branch || notes === undefined || !museToken) {
     throw new Error('missing configuration');
@@ -25,7 +26,8 @@ try {
     if (connectionKey === museToken) throw new Error('separate connection keys required');
     chatgpt = { origin, database, connectionKey, redirectUri };
   }
-  const app = createApp({ repo, branch, allowedPaths: JSON.parse(notes), museToken, chatgpt });
+  const app = createApp({ repo, branch, allowedPaths: JSON.parse(notes),
+    allowedAttachments: JSON.parse(attachments), museToken, chatgpt });
   app.listen(port, '127.0.0.1', (error?: Error) => {
     if (error) { process.stderr.write('HTTP サーバーを開始できませんでした。\n'); process.exitCode = 1; }
   });

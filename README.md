@@ -1,6 +1,6 @@
 # obsidian-agent-bridge
 
-Muse と ChatGPT から、GitHub の指定ブランチにある許可済みの Markdown ノートを読み取る。PC から push した変更も次の読み取りに反映する。編集は提供しない。
+Muse と ChatGPT から、GitHub の指定ブランチにある許可済みの Markdown ノートと添付ファイルを読み取る。PC から push した変更も次の読み取りに反映する。編集は提供しない。
 
 ## ローカルで起動する
 
@@ -11,6 +11,7 @@ Node.js 26 と Git が必要。`bridge/` で `npm ci` と `npm run build` を実
 | `BRIDGE_GIT_DIR` | Bridge 専用の bare リポジトリの絶対パス |
 | `BRIDGE_BRANCH` | 読み取るブランチ名。`refs/heads/` は含めない |
 | `BRIDGE_ALLOWED_NOTES` | 許可するノートのリポジトリ相対パスを並べた JSON 配列。例: `["Notes/Example.md"]` |
+| `BRIDGE_ALLOWED_ATTACHMENTS` | 許可する添付ファイルのリポジトリ相対パスを並べた JSON 配列。省略すると添付は取得できない |
 | `BRIDGE_MUSE_TOKEN` | Muse 専用の Bearer キー。`openssl rand -hex 32` などで生成する |
 | `PORT` | 待ち受けポート。省略すると `8788` |
 
@@ -39,6 +40,14 @@ REST API には本文の取得と同じ Bearer キーを使う。各操作は参
 リンク確認では、フォルダーを指定したリンクを別の場所にある同名ノートへ置き換えない。リンク元が 16 MiB を超える場合は `link_source_too_large` を返す。本文の範囲取得は引き続き使える。
 
 ローカルの受け入れテストは `bridge/` で `npm test` を実行する。架空のノートと隔離した Git リポジトリを使用し、実 Vault や GitHub の資格情報は不要。
+
+## 添付ファイルを読む
+
+Muse はノートと同じ Bearer キーで `GET /api/attachment` を呼ぶ。ChatGPT は `read_attachment` を使う。どちらも Vault ルートからの `path` を指定する。ノートにリンクがあっても、許可リストにない添付やシンボリックリンクは `not_found` になる。
+
+PNG、JPEG、GIF、WebP は元の画像を返す。PDF には `page`（1 始まり）を指定する。PDF の描画には Poppler の `pdftoppm`（Debian・Ubuntu では `poppler-utils`）が必要。指定したページだけを長辺 1,200 ピクセルの PNG に変換し、PDF 全体は返さない。ページが存在しない場合や PDF を描画できない場合は `pdf_page_unavailable` を返す。
+
+成功時には `path`、`commit`、`mimeType` と、PDF の場合は `page` を返す。Muse は Base64 の `data` を受け取り、ChatGPT は MCP の画像コンテンツを受け取る。画像は 5 MiB、PDF の元ファイルは 100 MiB まで。上限を超えると `attachment_too_large` を返す。PDF を検証する受け入れテストにも `pdftoppm` が必要。
 
 ## ChatGPT を接続する
 

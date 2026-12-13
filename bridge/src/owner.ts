@@ -1,0 +1,73 @@
+import { isUtf8 } from 'node:buffer';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import express from 'express';
+import { z } from 'zod';
+import type { NoteSnapshot } from './git-notes.js';
+import type { ApprovalQueue } from './note-edits.js';
+import { ownerRouter, type OwnerConfig } from './owner-login.js';
+import { page, review } from './owner-view.js';
+
+const decision = z.strictObject({ action: z.enum(['approve', 'reject', 'cancel']), ticket: z.string() });
+
+async function contents(view: NoteSnapshot, oid: string | undefined) {
+  if (!oid) return null;
+  const bytes = await view.readBlob(oid, 0, await view.blobSize(oid));
+  if (!isUtf8(bytes)) throw new Error('変更内容を UTF-8 で表示できません');
+  return bytes.toString('utf8');
+}
+
+export function mountOwner(app: express.Express, config: OwnerConfig, edits: ApprovalQueue,
+  snapshot: (pinned?: string) => Promise<NoteSnapshot>) {
+  const router = ownerRouter(config);
+  app.use('/owner', (_req, res, next) => {
+    res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+    res.set('Referrer-Policy', 'same-origin');
+    next();
+  }, router);
+
+  const key = randomBytes(32);
+  const sign = (session: string, payload: string) => createHmac('sha256', key).update(session).update(payload).digest('base64url');
+  router.get('/', async (_req, res) => {
+    const proposal = await edits.pending();
+    if (!proposal) return res.send(page('承認待ちの変更案はありません', ''));
+    const { base, candidate, paths } = proposal;
+    const before = await snapshot(base);
+    const after = await snapshot(candidate);
+    const shared = await snapshot();
+    const originals = await before.entries(paths);
+    const proposed = await after.entries(paths);
+    const current = shared.commit === base ? originals : await shared.entries(paths);
+    const changes = [];
+    for (const path of paths) {
+      changes.push({ path, before: await contents(before, originals.get(path)), after: await contents(after, proposed.get(path)),
+        current: current.get(path) === originals.get(path) ? undefined : await contents(shared, current.get(path)) });
+    }
+    // A Git commit binds the exact parent and tree, not just the displayed path list.
+    const payload = `${candidate}.${Date.now() + 600_000}.${shared.commit === base ? 'send' : 'discard'}`;
+    const ticket = `${payload}.${sign(res.locals.session, payload)}`;
+    return res.send(review({ ...proposal, current: shared.commit, changes }, ticket));
+  });
+
+  router.post('/decision', express.urlencoded({ extended: false, limit: '2kb' }), async (req, res) => {
+    const input = decision.safeParse(req.body);
+    if (!input.success) return res.sendStatus(400);
+    const { action, ticket } = input.data;
+    const [candidate, expires, scope] = ticket.split('.');
+    const payload = `${candidate}.${expires}.${scope}`;
+    const expected = Buffer.from(`${payload}.${sign(res.locals.session, payload)}`);
+    if (Buffer.byteLength(ticket) !== expected.length || !timingSafeEqual(Buffer.from(ticket), expected)
+      || (action === 'approve' && scope !== 'send')) return res.sendStatus(403);
+    const { status, body } = await edits.decide(candidate!, action, Number(expires));
+    if (status === 409) return res.status(409).send(page('操作は無効です',
+      '<p>期限が切れたか、変更案または共有状態が変わりました。ページを開き直して確認してください。</p>'));
+    if (status !== 200) return res.status(status).send(page('結果を確認できません',
+      '<p>共有状態を確認してから、承認ページを開き直してください。</p>'));
+    if (action !== 'approve') return res.send(page(action === 'reject' ? '変更案を却下しました' : '変更案を取り消しました',
+      '<p>共有先には送信していません。次の編集に進めます。</p>'));
+    return res.send(page('変更案を送信しました', `<p>共有先の履歴で確認した commit</p><code>${candidate}</code>`
+      + ('superseded' in body ? '<p>送信後に別の更新がありました。共有状態を読み直してください。</p>' : '')));
+  });
+  router.use((_error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    res.status(503).send(page('変更案を確認できません', '<p>共有先への接続と Bridge の設定を確認してください。</p>'));
+  });
+}

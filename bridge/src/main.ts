@@ -30,7 +30,14 @@ try {
   if (chatgptWrite !== undefined && chatgptWrite !== '0' && chatgptWrite !== '1') {
     throw new Error('invalid ChatGPT write configuration');
   }
-  const app = createApp({ repo, branch, allowedPaths: JSON.parse(notes),
+  const { BRIDGE_OWNER_ORIGIN: ownerOrigin, BRIDGE_GITHUB_CLIENT_ID: clientId,
+    BRIDGE_GITHUB_CLIENT_SECRET: clientSecret, BRIDGE_OWNER_GITHUB_ID: userId } = process.env;
+  let owner;
+  if ([ownerOrigin, clientId, clientSecret, userId].some(value => value !== undefined)) {
+    if (!ownerOrigin || !clientId || !clientSecret || !userId) throw new Error('incomplete owner configuration');
+    owner = { origin: ownerOrigin, clientId, clientSecret, userId };
+  }
+  const app = createApp({ repo, branch, allowedPaths: JSON.parse(notes), owner,
     allowedAttachments: JSON.parse(attachments), museToken, museWriteToken, chatgpt, chatgptWrite: chatgptWrite === '1' });
   app.listen(port, '127.0.0.1', (error?: Error) => {
     if (error) { process.stderr.write('HTTP サーバーを開始できませんでした。\n'); process.exitCode = 1; }

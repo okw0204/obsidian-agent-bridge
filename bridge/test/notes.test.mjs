@@ -150,6 +150,7 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
   const chatgpt = chatgptEnabled ? { origin: baseUrl, database: join(root, 'oauth.sqlite'),
     connectionKey: 'b'.repeat(64), redirectUri: `${baseUrl}/client-callback` } : undefined;
   const app = () => createApp({
+    owner: writable ? { origin: baseUrl, userId: '12345', clientId: 'local-client', clientSecret: 'a'.repeat(40) } : undefined,
     repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath, unlinkedPath, relatedPath, ...extraPaths], museToken, chatgpt,
     allowedAttachments, museWriteToken: writable ? museWriteToken : undefined, chatgptWrite: writable,
   });
@@ -202,7 +203,7 @@ fi
     },
     async edit(commit, operations, token = museWriteToken) {
       const response = await fetch(`${baseUrl}/api/notes/edit`, {
-        method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        method: 'POST', headers: { connection: 'close', authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify({ commit, operations }),
       });
       return { status: response.status, body: await response.json() };
@@ -256,9 +257,9 @@ test('Muse publishes an isolated batch and rejects stale, excluded and read-only
     cwd: remoteGit('rev-parse', '--absolute-git-dir'), maxBuffer: 10 * 1024 * 1024,
   });
   assert.deepEqual(actual, Buffer.concat([Buffer.from('---\r\nstatus: 新規'), huge.subarray(17)]));
+  assert.equal((await edit(commit, [{ op: 'replace', path: livePath, start: 3, end: 3, text: 'no' }])).status, 416);
   assert.deepEqual(await edit(commit, [{ op: 'replace', path: livePath, start: 0, end: Buffer.byteLength(`${initialText}追記\n`), text: '---\nstatus: test\n---\n' }]),
     { status: 409, body: { error: 'approval_required' } });
-  assert.equal((await edit(commit, [{ op: 'replace', path: livePath, start: 3, end: 3, text: 'no' }])).status, 416);
   assert.equal(remoteHead(), commit);
 });
 
@@ -300,14 +301,148 @@ test('Approval counts changed notes instead of operations', async t => {
   const { initialCommit, edit, getNote, remoteHead, auditTrackingUpdate } = await fixture(t, false, paths, undefined, true);
   const trackingUpdate = await auditTrackingUpdate();
   const create = paths.map(path => ({ op: 'create', path, text: '# new\n' }));
-  assert.deepEqual(await edit(initialCommit, create), { status: 409, body: { error: 'approval_required' } });
-  assert.equal(remoteHead(), initialCommit);
-  const nine = await edit(initialCommit, [...create.slice(0, 9), { op: 'append', path: paths[0], text: 'more\n' }]);
+  const nine = await edit(initialCommit, [...create.slice(0, 9), { op: 'append', path: paths[0], text: 'more\n' },
+    { op: 'append', path: livePath, text: '' }]);
   assert.equal(nine.status, 200);
   assert.deepEqual(nine.body.paths, paths.slice(0, 9));
   assert.equal(await trackingUpdate(), nine.body.commit);
   assert.equal((await getNote(paths[0])).body.text, '# new\nmore\n');
   assert.equal((await getNote(paths[9])).status, 404);
+  const ten = [...paths.slice(0, 9).map(path => ({ op: 'append', path, text: 'more' })), create[9]];
+  assert.deepEqual(await edit(nine.body.commit, ten), { status: 409, body: { error: 'approval_required' } });
+  assert.equal(remoteHead(), nine.body.commit);
+});
+
+test('An unpublished proposal survives restart and blocks edits but not shared or candidate reads', async t => {
+  const { initialCommit, edit, get, getNote, restart, remoteHead } = await fixture(t, false, [], undefined, true);
+  const merge = { op: 'merge', path: livePath, from: relatedPath, text: '統合後\n' };
+  assert.equal((await edit(initialCommit, [{ ...merge, from: invisiblePath }])).status, 404);
+  assert.equal((await edit(initialCommit, [{ ...merge, approved: true }])).status, 400);
+  const quote = await edit(initialCommit, [{ op: 'append', path: livePath, text: relatedText }]);
+  assert.equal(quote.status, 200);
+  const { commit } = quote.body;
+  assert.equal((await edit(commit, [merge])).body.error, 'approval_required');
+  await restart();
+  assert.equal((await edit(commit, [{ op: 'append', path: livePath, text: '別案' }])).body.error, 'approval_pending');
+  assert.equal((await getNote(livePath)).body.text, initialText + relatedText);
+  assert.equal((await getNote(relatedPath)).body.text, relatedText);
+  const { body: proposal } = await get('/api/proposal');
+  assert.equal(proposal.base, commit);
+  assert.equal(proposal.status, 'pending');
+  assert.deepEqual(proposal.paths, [relatedPath, livePath]);
+  const args = { path: livePath, candidate: proposal.candidate };
+  assert.equal((await get('/api/proposal', args)).body.text, merge.text);
+  const range = await get('/api/proposal', { ...args, offset: 3, limit: 3 });
+  assert.equal(Buffer.from(range.body.data, 'base64').toString(), '合');
+  assert.equal((await get('/api/proposal', { ...args, path: relatedPath })).body.deleted, true);
+  assert.equal((await get('/api/proposal', { ...args, path: invisiblePath })).status, 404);
+  assert.equal((await get('/api/proposal', { ...args, candidate: commit })).status, 409);
+  assert.equal((await get('/api/proposal', args, { token: null })).status, 401);
+  assert.equal(remoteHead(), commit);
+});
+
+// Exercise the full browser redirects and session checks. Only GitHub's two HTTPS responses are local.
+async function ownerLogin(t, baseUrl) {
+  const request = (path, cookie = '') => fetch(new URL(path, baseUrl), { headers: { cookie }, redirect: 'manual' });
+  const cookies = response => response.headers.getSetCookie().map(value => value.split(';')[0]).join('; ');
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (String(url) === 'https://github.com/login/oauth/access_token') {
+      return Response.json({ access_token: 'local-test', token_type: 'bearer' });
+    }
+    if (String(url) === 'https://api.github.com/user') return Response.json({ id: userId });
+    return realFetch(url, options);
+  });
+  let userId = 98765;
+  async function login() {
+    const start = await request('/owner/login');
+    const authorize = new URL(start.headers.get('location'));
+    assert.equal(authorize.origin, 'https://github.com');
+    assert.equal(authorize.searchParams.get('code_challenge_method'), 'S256');
+    const callback = new URL(authorize.searchParams.get('redirect_uri'));
+    callback.searchParams.set('code', 'test-code');
+    callback.searchParams.set('state', authorize.searchParams.get('state'));
+    assert.equal((await request(callback)).status, 403);
+    const result = await request(callback, cookies(start));
+    assert.equal((await request(callback, cookies(start))).status, 403);
+    return result;
+  }
+  assert.equal((await login()).status, 403);
+  userId = 12345;
+  const response = await login();
+  assert.equal(response.status, 303);
+  const cookie = cookies(response);
+  return {
+    async open() {
+      const page = await request('/owner', cookie);
+      const html = await page.text();
+      assert.equal(page.status, 200);
+      return { html, ticket: /name="ticket" value="([^"]+)"/.exec(html)?.[1] };
+    },
+    decide(ticket, action, origin = baseUrl) {
+      return fetch(`${baseUrl}/owner/decision`, { method: 'POST', headers: { cookie, origin },
+        body: new URLSearchParams({ ticket, action }) });
+    },
+  };
+}
+
+test('Only the logged-in owner can send the exact proposal shown, once', async t => {
+  const { edit, get, getNote, baseUrl, initialCommit, remoteHead, remoteGit } = await fixture(t, false, [], undefined, true);
+  const text = '<script>not markup</script>\n';
+  const ops = [{ op: 'merge', from: relatedPath, path: livePath, text }];
+  assert.equal((await edit(initialCommit, ops)).body.error, 'approval_required');
+  const anonymous = await fetch(`${baseUrl}/owner`, { headers: { authorization: `Bearer ${museWriteToken}` } });
+  assert.doesNotMatch(await anonymous.text(), /共有ノート/);
+  const { open, decide } = await ownerLogin(t, baseUrl);
+  const { html, ticket } = await open();
+  assert.ok(ticket);
+  assert.match(html, /共有ノート/);
+  assert.match(html, /&lt;script&gt;not markup&lt;\/script&gt;/);
+  assert.doesNotMatch(html, /<script>|exclusive secret marker/);
+  const unauth = await fetch(`${baseUrl}/owner/decision`, { method: 'POST', body: new URLSearchParams({ ticket, action: 'approve' }),
+    headers: { authorization: `Bearer ${museWriteToken}`, origin: baseUrl } });
+  assert.ok([401, 403].includes(unauth.status));
+  assert.equal((await decide(ticket, 'approve', 'https://other.invalid')).status, 403);
+  assert.equal((await decide(`${ticket}x`, 'approve')).status, 403);
+  assert.equal(remoteHead(), initialCommit);
+  const { candidate } = (await get('/api/proposal')).body;
+  assert.ok(html.includes(candidate));
+  const responses = await Promise.all([decide(ticket, 'approve'), decide(ticket, 'approve')]);
+  assert.deepEqual(responses.map(res => res.status).sort(), [200, 409]);
+  assert.match(await responses.find(res => res.ok).text(), /送信しました/);
+  assert.equal(remoteHead(), candidate);
+  assert.equal(remoteGit('rev-parse', `${remoteHead()}^`), initialCommit);
+  assert.equal((await getNote(livePath)).body.text, text);
+  assert.equal((await getNote(relatedPath)).status, 404);
+  assert.equal(remoteGit('show', `${remoteHead()}:${invisiblePath}`), privateText);
+  assert.equal((await open()).ticket, undefined);
+});
+
+test('Rejection, cancellation and expiration never authorize a later proposal or a changed base', async t => {
+  const { edit, publish, baseUrl, initialCommit, remoteHead } = await fixture(t, false, [], undefined, true);
+  const { open, decide } = await ownerLogin(t, baseUrl);
+  const remove = () => edit(initialCommit, [{ op: 'delete', path: livePath }]);
+  assert.equal((await remove()).body.error, 'approval_required');
+  const old = (await open()).ticket;
+  assert.equal((await decide(old, 'reject')).status, 200);
+  assert.equal((await remove()).body.error, 'approval_required');
+  assert.equal((await decide(old, 'approve')).status, 409);
+  const { ticket } = await open();
+  const now = Date.now();
+  const clock = t.mock.method(Date, 'now', () => now + 601_000);
+  assert.equal((await decide(ticket, 'approve')).status, 409);
+  clock.mock.restore();
+  assert.equal(remoteHead(), initialCommit);
+  const fresh = (await open()).ticket;
+  const latest = await publish(unlinkedPath, 'unrelated change');
+  assert.equal((await decide(fresh, 'approve')).status, 409);
+  const stale = await open();
+  assert.doesNotMatch(stale.html, /<button[^>]+value="approve"/);
+  assert.equal((await decide(stale.ticket, 'approve')).status, 403);
+  assert.equal((await decide(stale.ticket, 'cancel')).status, 200);
+  assert.equal((await decide(fresh, 'approve')).status, 409);
+  assert.equal(remoteHead(), latest);
+  assert.equal((await edit(latest, [{ op: 'append', path: livePath, text: '続き' }])).status, 200);
 });
 
 function fullNote(commit, text) {
@@ -644,7 +779,7 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
   assert.deepEqual(await result(tokens.access_token, symlinkPath), { error: 'not_found' });
   assert.equal((await getNote(livePath, { token: tokens.access_token })).status, 401);
   const tools = await (await mcp(tokens.access_token, 'tools/list')).json();
-  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['read_note', 'list_notes', 'search_notes', 'list_note_links', 'read_attachment', ...(write ? ['edit_notes'] : [])]);
+  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['read_note', 'list_notes', 'search_notes', 'list_note_links', 'read_attachment', 'read_proposal', ...(write ? ['edit_notes'] : [])]);
   for (const args of [{ path: imagePath }, { path: pdfPath, page: 2 }]) {
     const response = await mcp(tokens.access_token, 'tools/call', { name: 'read_attachment', arguments: args });
     const { result } = await response.json();
@@ -715,6 +850,13 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
     assert.deepEqual(rangedNote, (await getNote(largePath, { range })).body);
     assert.equal(Buffer.from(rangedNote.data, 'base64').subarray(0, 18).toString(),
       '---\r\nstatus: OAuth');
+    const deletion = { commit: remoteHead(), operations: [{ op: 'delete', path: livePath }] };
+    assert.equal((await tool(next.access_token, 'edit_notes', deletion)).body.error, 'approval_required');
+    const pending = (await tool(next.access_token, 'read_proposal', {})).body;
+    assert.equal(pending.source, 'chatgpt');
+    assert.equal((await tool(next.access_token, 'read_proposal', { candidate: pending.candidate, path: livePath })).body.deleted, true);
+    assert.deepEqual(await result(next.access_token, livePath), note);
+    assert.equal(remoteHead(), deletion.commit);
   } else {
     const call = await mcp(next.access_token, 'tools/call', { name: 'edit_notes', arguments: args });
     const outcome = await call.json();

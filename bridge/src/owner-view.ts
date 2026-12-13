@@ -1,0 +1,114 @@
+const entities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, char => entities[char]!);
+}
+
+function display(value: string, multiline = false): string {
+  return escapeHtml(value.replace(/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]/gu, char => {
+    if (multiline && (char === '\n' || char === '\t')) return char;
+    return `⟦U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟧`;
+  }));
+}
+
+export function page(title: string, content: string): string {
+  const heading = display(title);
+  return `<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${heading}</title>
+<style>
+  :root { color-scheme: light; color: #192126; background: #fff; font: 100%/1.65 system-ui, sans-serif; }
+  body { max-width: 52rem; margin: 0 auto; padding: 1.25rem 1rem 2rem; overflow-wrap: anywhere; }
+  h1, h2, h3 { line-height: 1.35; }
+  h1 { font-size: 1.6rem; }
+  h2 { font-size: 1.25rem; }
+  h3 { font-size: 1rem; }
+  section, footer { margin-block-start: 2rem; }
+  dl, ul { margin-block: .5rem; }
+  dt { font-weight: 650; }
+  dd { margin: 0 0 .75rem; }
+  a { color: #075067; text-underline-offset: .2em; }
+  footer a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+  :focus-visible { outline: 3px solid #075067; outline-offset: 3px; }
+  details { border-block-start: 1px solid #a0a9ad; }
+  summary { cursor: pointer; box-sizing: border-box; min-height: 2.75rem; padding: .65rem .25rem; }
+  .comparison { display: grid; gap: .75rem; }
+  .comparison > div { min-width: 0; }
+  pre { margin: 0; padding: .75rem; background: #f1f4f5; white-space: pre-wrap; }
+  code { font: .9375rem/1.6 ui-monospace, monospace; }
+  .warning { border-inline-start: .25rem solid; padding: .5rem .75rem; background: #f1f4f5; }
+  form { display: grid; gap: .75rem; }
+  button { min-height: 2.75rem; padding: .5rem .75rem; border: 1px solid #50616a; border-radius: .25rem;
+    background: #fff; color: inherit; cursor: pointer; font: inherit; font-weight: 650; }
+  button[value="approve"] { background: #075067; color: #fff; border-color: #075067; }
+  @media (min-width: 44rem) {
+    .comparison { grid-template-columns: 1fr 1fr; }
+    form { display: flex; flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body>
+<main>
+<h1>${heading}</h1>
+${content}
+</main>
+<footer><a href="/owner">承認ページを再読み込み</a></footer>
+</body>
+</html>`;
+}
+
+function note(value: string | null): string {
+  if (value === null) return '<p>ファイルなし</p>';
+  if (value === '') return '<p>空のファイル</p>';
+  return `<pre><code dir="auto">${display(value, true)}</code></pre>`;
+}
+
+export function review(data: {
+  base: string;
+  candidate: string;
+  current: string;
+  source: string;
+  reasons: string[];
+  changes: { path: string; before: string | null; after: string | null; current?: string | null }[];
+}, ticket: string): string {
+  const stale = data.current !== data.base;
+  return page('変更案の確認', `
+${stale ? '<p class="warning">共有状態が基準版から変わったため、この変更案は承認できません。</p>' : ''}
+<dl>
+  <dt>変更元</dt><dd><bdi>${display(data.source)}</bdi></dd>
+  <dt>変更案の基準版</dt><dd><code dir="ltr">${display(data.base)}</code></dd>
+  <dt>共有状態の最新版</dt><dd><code dir="ltr">${display(data.current)}</code></dd>
+  <dt>変更案（未反映）</dt><dd><code dir="ltr">${display(data.candidate)}</code></dd>
+</dl>
+<section aria-labelledby="reasons">
+  <h2 id="reasons">事前承認が必要な理由</h2>
+  <ul>${data.reasons.map(reason => `<li><bdi>${display(reason)}</bdi></li>`).join('')}</ul>
+</section>
+<section aria-labelledby="changes">
+  <h2 id="changes">変更内容（${data.changes.length} 件）</h2>
+  <p>ファイル名を選ぶと、基準版と変更案の内容を確認できます。制御文字など一部の見えない文字は、⟦U+202E⟧ のように表示します。</p>
+  ${data.changes.map(({ path, before, after, current }) => `<details>
+    <summary>${before === null ? '作成' : after === null ? '削除' : '変更'}　<code><bdi>${display(path)}</bdi></code></summary>
+    <div class="comparison">
+      <div><h3>変更前（基準版）</h3>${note(before)}</div>
+      <div><h3>変更後（未反映）</h3>${note(after)}</div>
+    </div>
+    ${current === undefined ? '' : `<h3>現在の共有状態</h3>${note(current)}`}
+  </details>`).join('\n')}
+</section>
+<section aria-labelledby="decision">
+  <h2 id="decision">変更案の取り扱い</h2>
+  ${stale ? '' : '<p>承認すると、変更案をすぐに共有先へ送信します。</p>'}
+  <p>却下または取消しを選ぶと、変更案を破棄します。共有状態には反映されません。</p>
+  <p>このページから操作できるのは表示から 10 分間です。期限が切れたら再読み込みしてください。</p>
+  <form method="post" action="/owner/decision">
+    <input type="hidden" name="ticket" value="${escapeHtml(ticket)}">
+    ${stale ? '' : '<button type="submit" name="action" value="approve">承認して送信</button>'}
+    <button type="submit" name="action" value="reject">却下して破棄</button>
+    <button type="submit" name="action" value="cancel">取り消して破棄</button>
+  </form>
+</section>`);
+}

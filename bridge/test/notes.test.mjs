@@ -172,7 +172,9 @@ import { runInNewContext } from 'node:vm';
 const vault = ${JSON.stringify(vault)};
 const [, , name, command, a, b] = process.argv;
 if (name !== 'vault=scratch') process.exit(1);
-const files = readdirSync(vault, { recursive: true }).filter(p => p.endsWith('.md'));
+const paths = readdirSync(vault, { recursive: true, withFileTypes: true }).filter(e => e.isFile())
+  .map(e => join(e.parentPath, e.name).slice(vault.length + 1));
+const files = paths.filter(p => p.endsWith('.md'));
 if (files.includes(${JSON.stringify(invisiblePath)})) process.exit(1);
 if (command === 'move') {
   renameSync(join(vault, a.slice(5)), join(vault, b.slice(3)));
@@ -183,15 +185,26 @@ if (command === 'move') {
     const links = Array.from(note.text.matchAll(/\\[\\[([^|\\]]+)(?:\\|[^\\]]+)?\\]\\]/g), m => ({
       original: m[0], link: m[1], position: { start: { offset: m.index }, end: { offset: m.index + m[0].length } },
     }));
-    note.cache = { text: note.text, links };
+    const position = m => ({ start: { offset: m.index }, end: { offset: m.index + m[0].length } });
+    const referenceLinks = Array.from(note.text.matchAll(/^\\[([^\\]]+)\\]: (\\S+)/gm),
+      m => ({ id: m[1], link: m[2], position: position(m) }));
+    const embeds = Array.from(note.text.matchAll(/!\\[.*?\\]\\(([^)]+)\\)/g),
+      m => ({ original: m[0], link: m[1], position: position(m) }));
+    const front = /^---\\nrelated: "(\\[\\[([^\\]]+)\\]\\])".*\\n---/.exec(note.text);
+    note.cache = { text: note.text, links: front ? links.filter(l => l.position.start.offset >= front[0].length) : links,
+      referenceLinks, embeds, frontmatterPosition: front && position(front),
+      frontmatterLinks: front && [{ original: front[1], link: front[2] }] };
   }
   const app = {
-    vault: { adapter: { getBasePath: () => vault }, getMarkdownFiles: () => notes, read: file => file.text },
+    vault: { adapter: { getBasePath: () => vault }, getMarkdownFiles: () => notes,
+      getFiles: () => paths.map(path => ({ path })), read: file => file.text },
     metadataCache: {
       getFileCache: file => file.cache,
       getFirstLinkpathDest(name, source) {
+        name = decodeURIComponent(name);
         if (name.startsWith('.')) name = join(dirname(source), name);
-        return notes.find(note => note.path === name || note.path === name + '.md');
+        const path = paths.find(p => p === name || p === name + '.md') ?? paths.find(p => p.endsWith('/' + name + '.md'));
+        return path && { path };
       },
     },
   };
@@ -289,6 +302,20 @@ test('Muse moves a note and repairs heading and block links without copying priv
   assert.match(remoteGit('show', `${branch}:${relatedPath}`),
     /^\[\[(?:\.\.\/)?Notes\/Missing#共有ノート\|別名\]\] \[\[(?:\.\.\/)?Notes\/Missing#\^id\]\] \[\[Future\]\]$/);
   assert.equal(remoteGit('show', `${branch}:${invisiblePath}`), privateText);
+});
+
+test('Moving preserves attachment and reference links and ignores a duplicate in a YAML comment', async t => {
+  const to = 'Archive/New.md';
+  const { enableMoves, publish, edit, remoteGit } = await fixture(t, false, [to], [imagePath], true);
+  await enableMoves();
+  const front = '---\nrelated: "[[Future]]" # [[Future]]\n---\n';
+  await publish(livePath, front + '# Title\n![image](./pixel.png)');
+  const commit = await publish(relatedPath, '[Read][id]\n\n[id]: ../Notes/共有🚲.md#Title');
+  const result = await edit(commit, [{ op: 'move', path: livePath, to }]);
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(remoteGit('show', `${branch}:${to}`), front + '# Title\n![image](../Notes/pixel.png)');
+  assert.equal(remoteGit('show', `${branch}:${relatedPath}`), '[Read][id]\n\n[id]: ./New.md#Title');
+  assert.equal(remoteGit('rev-parse', `${branch}:${imagePath}`), remoteGit('rev-parse', `${commit}:${imagePath}`));
 });
 
 test('Unexpected changes on Obsidian reread never reach the shared branch', async t => {

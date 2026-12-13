@@ -54,7 +54,7 @@ function hasBody(bytes: Buffer) {
 }
 
 export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<string>, snapshot: () => Promise<NoteSnapshot>,
-  moveVault?: string) {
+  moveVault?: string, attachmentPaths: readonly string[] = []) {
   let tail = Promise.resolve();
   const shared = `refs/heads/${branch}`;
 
@@ -132,6 +132,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     return workspace(commit, source, async context => {
       const { git, work } = context;
       let movedMode: string | undefined;
+      let originals: Map<string, string> | undefined;
       if (move) {
         if (!moveVault) return failure(503, 'move_unavailable');
         const entries = await view.entries([...allowed]);
@@ -145,7 +146,9 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
           if (!isUtf8(bytes)) return failure(422, 'invalid_utf8');
           notes.set(path, bytes.toString());
         }
-        const result = await moveNotes(moveVault, notes, move.path, move.to);
+        originals = notes;
+        const attachments = await view.entries(attachmentPaths);
+        const result = await moveNotes(moveVault, notes, move, attachments, view);
         operations = [{ op: 'delete', path: move.path }, { op: 'create', path: move.to, text: result.get(move.to)! }];
         for (const [path, original] of notes) {
           if (path === move.path) continue;
@@ -172,7 +175,9 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
         const match = /^100(644|755) blob ([a-f0-9]+)\t/.exec(entry);
         if (entry && !match) return failure(404, 'not_found');
         let original: Buffer | undefined;
-        if (match) {
+        if (match && originals) {
+          original = Buffer.from(originals.get(path)!);
+        } else if (match) {
           await view.copyBlob(match[2]!, file);
           original = await readFile(file);
           await rm(file);

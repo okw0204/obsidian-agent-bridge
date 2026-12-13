@@ -5,12 +5,15 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import { repair, UnclearLink, type Snapshot } from './move-links.js';
+import { safePath, type NoteSnapshot } from './git-notes.js';
+import { attachmentType } from './attachments.js';
+import { repair, UnclearLink, type Move, type Snapshot } from './move-links.js';
 
 const exec = promisify(execFile);
 const lockName = '.bridge-move';
 const snapshotOutput = z.object({
   vault: z.string(), ready: z.boolean(), unclear: z.object({ path: z.string(), raw: z.string() }).optional(),
+  attachments: z.array(z.string()).optional(),
   notes: z.array(z.tuple([z.string(), z.object({
     text: z.string(), links: z.array(z.object({
       start: z.number().int().nonnegative(), end: z.number().int().nonnegative(), raw: z.string(),
@@ -63,6 +66,13 @@ const snapshotCode = `async expected => {
       if (text.slice(start.offset, end.offset) !== reference.original) return pending();
       add(reference, start.offset, end.offset);
     }
+    for (const ref of cache.referenceLinks || []) {
+      const { start, end } = ref.position;
+      const raw = text.slice(start.offset, end.offset);
+      const offset = start.offset + raw.length - raw.trimStart().length;
+      if (!raw.trimStart().startsWith('[')) return pending();
+      add({ link: ref.link, original: raw.trimStart() }, offset, end.offset);
+    }
     const properties = new Map();
     for (const reference of cache.frontmatterLinks || []) {
       const raw = reference.original;
@@ -75,7 +85,9 @@ const snapshotCode = `async expected => {
       if (position && raw) {
         let index = text.indexOf(raw, position.start.offset);
         while (index >= 0 && index + raw.length <= position.end.offset && offsets.length <= group.length) {
-          offsets.push(index);
+          const line = text.slice(text.lastIndexOf(String.fromCharCode(10), index) + 1, index);
+          const unquoted = line.replace(/"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*'/g, '');
+          if (!/(?:^|\\s)#/.test(unquoted)) offsets.push(index);
           index = text.indexOf(raw, index + raw.length);
         }
       }
@@ -87,17 +99,19 @@ const snapshotCode = `async expected => {
     links.sort((a, b) => a.start - b.start || a.end - b.end);
     notes.push([name, { text, links }]);
   }
-  return JSON.stringify({ vault, ready: true, notes });
+  const attachments = app.vault.getFiles().filter(file => !files.has(file.path)).map(file => file.path);
+  return JSON.stringify({ vault, ready: true, notes, attachments });
 }`.split('\n').map(line => line.trim()).join(' ');
 
-const safeNote = (path: string) => path.isWellFormed() && !/[\\:\x00-\x1f\x7f]/.test(path)
-  && /\.md$/i.test(path) && path.split('/').every(part => part && !part.startsWith('.'));
+const safeNote = (path: string) => safePath(path) && /\.md$/i.test(path);
 const same = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino;
 const missing = (error: unknown) => error instanceof Error && 'code' in error && error.code === 'ENOENT';
 const statIfPresent = (path: string) => lstat(path).catch(error => { if (!missing(error)) throw error; });
 const unsafe = () => new Error('作業用 Vault の安全性を確認できません');
 
-export async function moveNotes(vault: string, notes: Map<string, string>, from: string, to: string): Promise<Map<string, string>> {
+export async function moveNotes(vault: string, notes: Map<string, string>, move: Move,
+  attachments: ReadonlyMap<string, string>, view: NoteSnapshot): Promise<Map<string, string>> {
+  const { path: from, to } = move;
   const name = basename(vault);
   if (!isAbsolute(vault) || !name || /[\\=\x00-\x1f\x7f]/.test(name) || !notes.has(from) || notes.has(to)
     || !safeNote(to) || ![...notes.keys()].every(safeNote)) throw unsafe();
@@ -121,6 +135,8 @@ export async function moveNotes(vault: string, notes: Map<string, string>, from:
     try { value = snapshotOutput.parse(JSON.parse(out)); } catch { throw unsafe(); }
     if (value.vault !== root) throw unsafe();
     if (value.unclear) throw new UnclearLink(value.unclear.path, value.unclear.raw);
+    if (value.ready && (!value.attachments || value.attachments.length !== staged.size
+      || value.attachments.some(path => !staged.has(path)))) return;
     return value.ready ? new Map(value.notes) : undefined;
   }
 
@@ -178,7 +194,7 @@ export async function moveNotes(vault: string, notes: Map<string, string>, from:
         for (const [path, { text, links }] of indexed) {
           if (text !== await readOwned(path) || (expected && text !== expected.get(path)) || links.some(link =>
             link.end <= link.start || link.end > text.length || link.raw !== text.slice(link.start, link.end)
-              || (link.target !== null && !paths.has(link.target)))) {
+              || (link.target !== null && !paths.has(link.target) && !staged.has(link.target)))) {
             consistent = false;
             break;
           }
@@ -191,6 +207,7 @@ export async function moveNotes(vault: string, notes: Map<string, string>, from:
     throw new Error('Obsidian の索引が作業用 Vault と一致しません');
   }
 
+  const staged = new Set<string>();
   await checkEmpty(false);
   await reread(new Set());
   try {
@@ -199,6 +216,15 @@ export async function moveNotes(vault: string, notes: Map<string, string>, from:
     const destination = join(root, to);
     const source = join(root, from);
     await makeDir(dirname(destination));
+    // Resolve relative embeds in Obsidian, but never stage attachments in the Git diff.
+    for (const [path, oid] of attachments) {
+      if (!safePath(path) || !attachmentType(path)) throw unsafe();
+      const absolute = join(root, path);
+      await makeDir(dirname(absolute));
+      await view.copyBlob(oid, absolute);
+      files.set(absolute, await lstat(absolute));
+      staged.add(path);
+    }
     for (const [path, text] of notes) {
       const absolute = join(root, path);
       await makeDir(dirname(absolute));
@@ -222,7 +248,7 @@ export async function moveNotes(vault: string, notes: Map<string, string>, from:
     if (await statIfPresent(source)) throw unsafe();
     const final = new Map<string, string>();
     for (const [path, { text }] of after) final.set(path, text);
-    const corrections = repair(before, after, from, to);
+    const corrections = repair(before, after, move);
     for (const [path, text] of corrections) {
       if (await readOwned(path) !== final.get(path)) throw unsafe();
       const handle = await ownedFile(path, true);
@@ -234,7 +260,7 @@ export async function moveNotes(vault: string, notes: Map<string, string>, from:
       }
       final.set(path, text);
     }
-    if (corrections.size && repair(before, await reread(paths, final), from, to).size) {
+    if (corrections.size && repair(before, await reread(paths, final), move).size) {
       throw new Error('Obsidian のリンク修正を確認できません');
     }
     return final;

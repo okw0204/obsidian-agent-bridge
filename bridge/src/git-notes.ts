@@ -4,6 +4,11 @@ import { createWriteStream } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 
+export function safePath(value: unknown): value is string {
+  return typeof value === 'string' && value.isWellFormed() && !/[\\:\x00-\x1f\x7f]/.test(value)
+    && value.split('/').every(part => part !== '' && !part.startsWith('.'));
+}
+
 export const MAX_READ_BYTES = 256 * 1024;
 export const MAX_LINK_SOURCE_BYTES = 16 * 1024 * 1024;
 const exec = promisify(execFile);

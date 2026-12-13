@@ -2,6 +2,7 @@ import { posix } from 'node:path';
 
 type Link = { start: number; end: number; raw: string; target: string | null; fragment: string; valid: boolean };
 export type Snapshot = Map<string, { text: string; links: Link[] }>;
+export type Move = { path: string; to: string };
 
 export class UnclearLink extends Error {
   constructor(readonly path: string, readonly raw: string) {
@@ -29,7 +30,8 @@ function destination(raw: string): Destination | undefined {
     else if (raw[i] === '[') depth++;
     else if (raw[i] === ']' && --depth === 0) break;
   }
-  if (raw[i + 1] !== '(' || !raw.endsWith(')')) return;
+  const definition = raw[i + 1] === ':';
+  if (!definition && (raw[i + 1] !== '(' || !raw.endsWith(')'))) return;
   i += 2;
   while (/\s/.test(raw[i] ?? '')) i++;
   const angle = raw[i] === '<';
@@ -42,11 +44,12 @@ function destination(raw: string): Destination | undefined {
     } else if (!angle && char === '(') depth++;
     else if (!angle && char === ')') depth--;
   }
+  if (definition) return { start, end: i, wiki: false };
 }
 
 const withoutMd = (path: string) => path.replace(/\.md$/i, '');
 
-function ambiguous(link: Link, before: Snapshot, from: string, to: string, changed: boolean) {
+function ambiguous(link: Link, before: Snapshot, { path: from, to }: Move, changed: boolean) {
   const dest = destination(link.raw);
   if (!dest) return false;
   let name = link.raw.slice(dest.start, dest.end);
@@ -73,14 +76,13 @@ function encodePath(path: string) {
     char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)).join('/');
 }
 
-function preserve(link: Link, current: Link, before: Snapshot, path: string, sourceMoved: boolean, from: string, to: string) {
-  if (link.target === null) {
-    if (ambiguous(link, before, from, to, sourceMoved || current.raw !== link.raw || current.target !== null)) {
-      throw new UnclearLink(path, link.raw);
-    }
-    return link.raw;
+function preserve(link: Link, current: Link, before: Snapshot, path: string, sourceMoved: boolean, move: Move) {
+  // Obsidian can choose one of several same-name matches even without an explicit path.
+  if (ambiguous(link, before, move, sourceMoved || current.raw !== link.raw || current.target !== link.target)) {
+    throw new UnclearLink(path, link.raw);
   }
-  const target = link.target === from ? to : link.target;
+  if (link.target === null) return link.raw;
+  const target = link.target === move.path ? move.to : link.target;
   const same = current.target === target && current.fragment === link.fragment && (!link.valid || current.valid);
   if (same && current.raw === link.raw) return current.raw;
   const original = destination(link.raw);
@@ -113,7 +115,8 @@ function spanMatches(text: string, { start, end, raw }: Link, offset: number) {
 }
 
 // Pass the original snapshot again after writing the returned texts and rereading Obsidian.
-export function repair(before: Snapshot, after: Snapshot, from: string, to: string): Map<string, string> {
+export function repair(before: Snapshot, after: Snapshot, move: Move): Map<string, string> {
+  const { path: from, to } = move;
   const changed = new Map<string, string>();
   if (before.size !== after.size || !before.has(from) || !after.has(to)
     || from !== to && (before.has(to) || after.has(from))) {
@@ -136,7 +139,7 @@ export function repair(before: Snapshot, after: Snapshot, from: string, to: stri
         || (!(sameText && oldEnd === newEnd) && !current.text.startsWith(note.text.slice(oldEnd, link.start), newEnd))) {
         throw new Error('Unexpected text outside matched links after Obsidian move');
       }
-      const raw = preserve(link, updated, before, path, source !== path, from, to);
+      const raw = preserve(link, updated, before, path, source !== path, move);
       if (raw !== updated.raw) {
         (parts ??= []).push(current.text.slice(copyFrom, updated.start), raw);
         copyFrom = updated.end;

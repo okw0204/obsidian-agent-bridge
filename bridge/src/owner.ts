@@ -33,10 +33,19 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
     if (state.status === 'none' || state.status === 'published') {
       return res.send(page('承認待ちの変更案はありません', receipt));
     }
-    function ticket(candidate: string, scope: 'send' | 'discard') {
+    function ticket(candidate: string, scope: 'send' | 'retry' | 'discard') {
       // A Git commit binds the exact parent and tree, not just the displayed path list.
       const payload = `${candidate}.${Date.now() + 600_000}.${scope}`;
       return `${payload}.${sign(res.locals.session, payload)}`;
+    }
+    if (state.status === 'interrupted') {
+      return res.send(page('変更案の保存または候補の作成が中断しました', `
+        <p>再送すると保存した依頼から変更案を作り直します。通常編集はそのまま送信し、承認が必要な場合は確認画面で止まります。</p>
+        <form method="post" action="/owner/decision">
+          <input type="hidden" name="ticket" value="${ticket(state.candidate, 'retry')}">
+          <button name="action" value="retry">再送</button>
+          <button name="action" value="cancel">中断した依頼を取り消す</button>
+        </form>`));
     }
     if (state.status === 'restricted') {
       return res.send(review(null, ticket(state.candidate, 'discard'), receipt));
@@ -68,7 +77,7 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
       }
     }
     return res.send(review({ ...proposal, current: shared.commit, changes, draft },
-      ticket(candidate, shared.commit === base && proposal.reasons.length ? 'send' : 'discard'), receipt));
+      ticket(candidate, shared.commit !== base ? 'discard' : proposal.reasons.length ? 'send' : 'retry'), receipt));
   });
 
   router.post('/decision', express.urlencoded({ extended: false, limit: '2kb' }), async (req, res) => {
@@ -79,15 +88,16 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
     const payload = `${candidate}.${expires}.${scope}`;
     const expected = Buffer.from(`${payload}.${sign(res.locals.session, payload)}`);
     if (Buffer.byteLength(ticket) !== expected.length || !timingSafeEqual(Buffer.from(ticket), expected)
-      || (action === 'approve' && scope !== 'send')) return res.sendStatus(403);
+      || (action === 'approve' && scope !== 'send') || (action === 'retry' && scope !== 'retry')) return res.sendStatus(403);
     const { status, body } = await edits.decide(candidate!, action, Number(expires));
+    if ('error' in body && body.error === 'approval_required') return res.redirect(303, '/owner');
     if (status === 409) return res.status(409).send(page('操作は無効です',
       '<p>期限が切れたか、変更案または共有状態が変わりました。ページを開き直して確認してください。</p>'));
     if (status !== 200) return res.status(status).send(page('結果を確認できません',
       '<p>共有状態を確認してから、承認ページを開き直してください。</p>'));
-    if (action !== 'approve') return res.send(page(action === 'reject' ? '変更案を却下しました' : '変更案を取り消しました',
+    if (action === 'reject' || action === 'cancel') return res.send(page(action === 'reject' ? '変更案を却下しました' : '変更案を取り消しました',
       '<p>共有先には送信していません。次の編集に進めます。</p>'));
-    return res.send(page('変更案を送信しました', `<p>共有先の履歴で確認した commit</p><code>${candidate}</code>`
+    return res.send(page('変更案を送信しました', `<p>共有先の履歴で確認した commit</p><code>${'commit' in body ? body.commit : candidate}</code>`
       + ('superseded' in body ? '<p>送信後に別の更新がありました。共有状態を読み直してください。</p>' : '')));
   });
   router.use((_error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {

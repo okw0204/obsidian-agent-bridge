@@ -77,10 +77,11 @@ export function review(data: {
   merges: { from: string; path: string }[];
   changes: { path: string; before: string | null; after: string | null; current?: { text: string | null | undefined } }[];
 } | null, ticket: string, receipt: string): string {
-  const stale = !data || data.current !== data.base || !data.reasons.length;
+  const stale = !data || data.current !== data.base;
+  const retry = data && !data.reasons.length;
   const details = !data ? '<p class="warning">許可リスト外のノートが含まれるため、この変更案は表示・承認できません。</p>' : `
 ${data.current !== data.base ? '<p class="warning">共有状態が変わったため、承認できません。AI に最新版をもとに案を作り直すよう依頼するか、取り消してください。</p>'
-  : !data.reasons.length ? '<p class="warning">通常編集の送信が完了していません。AI に再送を依頼するか、取り消してください。</p>' : ''}
+  : retry ? '<p class="warning">通常編集の送信が完了していません。内容を確認して再送するか、取り消してください。</p>' : ''}
 <p>${data.source === 'muse' ? 'Muse' : 'ChatGPT'} の変更案です。まだ共有先には反映していません。</p>
 <details>
   <summary>基準版と変更案の commit</summary>
@@ -114,12 +115,13 @@ ${data.draft.length ? `<details><summary>最初の AI 案（比較用・送信�
   return page('変更案の確認', `${details}
 <section aria-labelledby="decision">
   <h2 id="decision">変更案の取り扱い</h2>
-  ${stale ? '' : '<p>承認すると、変更案をすぐに共有先へ送信します。</p>'}
+  ${stale || retry ? '' : '<p>承認すると、変更案をすぐに共有先へ送信します。</p>'}
   <p>却下または取消しを選ぶと、変更案を破棄します。共有状態には反映されません。</p>
   <p>このページから操作できるのは表示から 10 分間です。期限が切れたら再読み込みしてください。</p>
   <form method="post" action="/owner/decision">
     <input type="hidden" name="ticket" value="${escapeHtml(ticket)}">
-    ${stale ? '' : '<button type="submit" name="action" value="approve">承認して送信</button>'}
+    ${stale ? '' : retry ? '<button type="submit" name="action" value="retry">再送</button>'
+      : '<button type="submit" name="action" value="approve">承認して送信</button>'}
     <button type="submit" name="action" value="reject">却下して破棄</button>
     <button type="submit" name="action" value="cancel">取り消して破棄</button>
   </form>

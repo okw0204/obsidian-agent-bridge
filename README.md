@@ -80,7 +80,11 @@ Muse は読み書き用キーで `POST /api/notes/edit` に JSON を送る。Cha
 
 案の `base` が古ければ、AI に共有先の最新版と未公開案を比較してもらう。Muse の `POST /api/notes/edit` または ChatGPT の `edit_notes` で、`resolve` に未公開案の `candidate`、`commit` に最新の共有版、`operations` に競合していない分も含めたバッチ全体を指定する。`proposal_changed` なら案を読み直す。
 
-通常編集の送信に失敗し、共有版が変わっていなければ、同じ `commit` と `operations` に `resolve` を添えて再送できる。本人の承認は必要ない。
+保存や候補作成が中断すると `status: interrupted` と `reason: preparation_interrupted` が返る。通常編集の送信を確認できなければ `reason: publication_unconfirmed` が返る。どちらの場合も新しい編集は受け付けない。再起動や再接続だけでは再送しない。
+
+本人用ページで「再送」を選ぶか、チャットで再送を依頼する。本人の指示を受けた AI は、状態確認で返った `candidate` を `{"retry":"候補の ID"}` の形で Muse の `POST /api/notes/edit` または ChatGPT の `retry_proposal` に渡す。編集内容は送り直さない。
+
+候補がなければ保存した依頼から作り直す。承認が必要な案は本人用ページで確認する。候補が共有先の履歴にあれば再送しない。未反映で共有版が変わっていれば、上記の手順で案を作り直す。
 
 Bridge は新しい差分と操作から承認の要否を判定し直す。同じノートで競合した場合や元の変更対象を一部取り下げた場合は、本人の承認が必要になる。対象がまったく重ならない別の案には差し替えられない。本人用ページで「最初の AI 案」と最新版、解消案を見比べ、承認して送信するか、取り消して次の編集に進む。判断するまでは、変更案の一覧にある `original.candidate` と `original.paths` からも最初の案を読める。
 

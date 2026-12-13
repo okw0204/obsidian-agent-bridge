@@ -56,8 +56,19 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
       changes.push({ path, before: original, after: proposedText,
         current: current.get(path) === originals.get(path) ? undefined : { text: await contents(shared, current.get(path)) } });
     }
-    return res.send(review({ ...proposal, current: shared.commit, changes },
-      ticket(candidate, shared.commit === base ? 'send' : 'discard'), receipt));
+    const draft = [];
+    if (proposal.original) {
+      const first = await snapshot(proposal.original.candidate);
+      const entries = await first.entries(proposal.original.paths);
+      const omitted = await shared.entries(proposal.original.paths.filter(path => !proposed.has(path) && !paths.includes(path)));
+      for (const path of proposal.original.paths) {
+        const text = await contents(first, entries.get(path));
+        if (text === undefined) throw new Error('元の変更案を UTF-8 で表示できません');
+        draft.push({ path, text, current: paths.includes(path) ? undefined : { text: await contents(shared, omitted.get(path)) } });
+      }
+    }
+    return res.send(review({ ...proposal, current: shared.commit, changes, draft },
+      ticket(candidate, shared.commit === base && proposal.reasons.length ? 'send' : 'discard'), receipt));
   });
 
   router.post('/decision', express.urlencoded({ extended: false, limit: '2kb' }), async (req, res) => {

@@ -13,8 +13,11 @@ import { UnclearLink } from './move-links.js';
 const exec = promisify(execFile);
 const fields = { path: z.string(), text: z.string().refine(text => text.isWellFormed() && !text.includes('\0')) };
 const offset = z.number().int().nonnegative();
+const revision = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+const conflict = '競合の解消';
 export const editSchema = z.strictObject({
-  commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  commit: revision,
+  resolve: revision.optional(),
   operations: z.array(z.discriminatedUnion('op', [
     z.strictObject({ op: z.literal('create'), ...fields }),
     z.strictObject({ op: z.literal('append'), ...fields }),
@@ -31,10 +34,13 @@ type Result = { status: number; body: object };
 export const ownerAction = z.enum(['approve', 'reject', 'cancel']);
 const metadata = z.object({
   source: z.enum(['muse', 'chatgpt']), reasons: z.array(z.string()), branch: z.string(),
+  conflicted: z.boolean().optional(),
   merges: z.array(z.object({ from: z.string(), path: z.string() })),
 });
 interface Candidate { base: string; candidate: string; paths: string[]; source: Source }
-type Proposal = Candidate & Pick<z.infer<typeof metadata>, 'merges' | 'reasons'>;
+type Proposal = Candidate & Pick<z.infer<typeof metadata>, 'merges' | 'reasons' | 'conflicted'> & {
+  original?: { candidate: string; paths: string[] };
+};
 type QueueState = { status: 'pending'; proposal: Proposal; shared: NoteSnapshot }
   | { status: 'restricted'; candidate: string } | { status: 'published'; candidate: string } | { status: 'none' };
 type Action = z.infer<typeof ownerAction>;
@@ -59,6 +65,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
   const shared = `refs/heads/${branch}`;
 
   const pendingRef = 'refs/bridge/pending';
+  const originalRef = (candidate: string) => `refs/bridge/original/${candidate}`;
   const receiptRef = `refs/bridge/last-approved/${branch}`;
   const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1' };
   const local = async (...args: string[]) => (await exec('git', args, { cwd: repo, env: gitEnv, timeout: 15_000 })).stdout;
@@ -80,27 +87,45 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     // Preserve the owner's receipt even when an AI read discovered the successful push.
     if (published) await local('update-ref', receiptRef, candidate);
     await local('update-ref', '-d', pendingRef, candidate);
+    await local('update-ref', '-d', originalRef(candidate));
   }
 
-  async function inspect(): Promise<QueueState> {
-    const candidate = await resolveRef(pendingRef);
-    if (!candidate) return { status: 'none' };
+  function targets(paths: string[], merges: { path: string }[]) {
+    return new Set([...paths, ...merges.map(op => op.path)]);
+  }
+
+  async function readDraft(candidate: string) {
     const [base, message] = (await local('show', '-s', '--format=%P%n%B', candidate)).split('\n');
     const info = metadata.parse(JSON.parse(message!));
     const paths = (await local('diff-tree', '-r', '--no-renames', '--name-only', '-z', base!, candidate)).split('\0');
     paths.pop();
     if (info.branch !== branch || !paths.length) throw new Error('変更案と現在の共有設定が一致しません');
+    return { base: base!, info, paths };
+  }
+
+  async function inspect(): Promise<QueueState> {
+    const candidate = await resolveRef(pendingRef);
+    if (!candidate) return { status: 'none' };
+    const { base, info, paths } = await readDraft(candidate);
     // A push can succeed even if the subsequent fetch or local ref cleanup failed.
     const shared = await snapshot();
     if (shared.commit !== base && await inHistory(candidate, shared.commit)) {
-      await finish(candidate, true);
+      await finish(candidate, info.reasons.length > 0);
       return { status: 'published', candidate };
     }
-    if (paths.some(path => !allowed.has(path)) || info.merges.some(op => !allowed.has(op.path) || !allowed.has(op.from))) {
+    const first = await resolveRef(originalRef(candidate));
+    let original;
+    if (first) {
+      const draft = await readDraft(first);
+      original = { candidate: first, paths: [...targets(draft.paths, draft.info.merges)] };
+    }
+    if (paths.some(path => !allowed.has(path)) || original?.paths.some(path => !allowed.has(path))
+      || info.merges.some(op => !allowed.has(op.path) || !allowed.has(op.from))) {
       return { status: 'restricted', candidate };
     }
     return { status: 'pending', shared, proposal: {
-      base: base!, candidate, paths, source: info.source, reasons: info.reasons, merges: info.merges,
+      base, candidate, paths, source: info.source, reasons: info.reasons, merges: info.merges, original,
+      conflicted: info.conflicted,
     } };
   }
 
@@ -119,15 +144,19 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     }
   }
 
-  async function publish({ commit, operations }: Edit, source: Source) {
+  async function publish({ commit, operations, resolve }: Edit, source: Source) {
     const move = operations.find(op => op.op === 'move');
     if (move && (operations.length !== 1 || move.path === move.to)) return failure(400, 'invalid_edit');
     if ((move && !allowed.has(move.to)) || operations.some(op => !allowed.has(op.path) || (op.op === 'merge' && !allowed.has(op.from)))) {
       return failure(404, 'not_found');
     }
     const state = await inspect();
-    if (state.status === 'pending' || state.status === 'restricted') return failure(409, 'approval_pending');
-    const view = await snapshot();
+    const previous = state.status === 'pending' ? state.proposal : undefined;
+    if (state.status === 'restricted' || (previous && !resolve)) return failure(409, 'approval_pending');
+    if (resolve && (previous?.candidate !== resolve || (previous.base === commit && previous.reasons.length > 0))) {
+      return failure(409, 'proposal_changed');
+    }
+    const view = state.status === 'pending' ? state.shared : await snapshot();
     if (view.commit !== commit) return failure(409, 'revision_changed');
     return workspace(commit, source, async context => {
       const { git, work } = context;
@@ -254,17 +283,30 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
         paths.push(path);
       }
       if (paths.length !== changed.size) return failure(409, 'unexpected_diff');
+      if (previous) {
+        const prior = targets(previous.paths, previous.merges);
+        const original = previous.original?.paths ?? [...prior];
+        const current = targets(paths, merges);
+        for (const path of original) prior.add(path);
+        if (![...current].some(path => prior.has(path))) return failure(409, 'proposal_changed');
+        if (previous.conflicted || await git('--literal-pathspecs', 'diff-tree', '-r', '--name-only', '-z',
+          previous.base, commit, '--', ...prior, ...current)) reasons.add(conflict);
+        if (original.some(path => !current.has(path))) reasons.add('変更対象の一部を取り下げ');
+      }
       // Git lists both paths of the same moved note.
       if (paths.length - (move ? 1 : 0) >= 10) reasons.add('10 ノート以上の変更');
       // The random batch ID makes even an identical resubmission a new approval target.
-      const message = reasons.size ? JSON.stringify({ source, branch, reasons: [...reasons], merges, id: randomUUID() })
-        : `Publish note edit (${source})`;
+      const message = JSON.stringify({ source, branch, reasons: [...reasons], merges, id: randomUUID(),
+        conflicted: reasons.has(conflict) || undefined });
       const candidate = (await git('-c', 'commit.gpgSign=false', 'commit-tree', tree, '-p', commit, '-m', message)).trim();
-      if (reasons.size) {
-        await git('update-ref', pendingRef, candidate, '');
-        return failure(409, 'approval_required');
-      }
-      return send(context, { base: commit, candidate, paths, source });
+      // Keep the first draft reachable locally without publishing it as a merge parent.
+      if (previous) await git('update-ref', originalRef(candidate), previous.original?.candidate ?? previous.candidate);
+      await git('update-ref', pendingRef, candidate, resolve ?? '');
+      if (previous?.original) await git('update-ref', '-d', originalRef(previous.candidate));
+      if (reasons.size) return failure(409, 'approval_required');
+      const result = await send(context, { base: commit, candidate, paths, source });
+      if (result.status === 200) await finish(candidate, false);
+      return result;
     });
   }
 
@@ -335,6 +377,7 @@ fi
         if (state.status === 'restricted') return failure(409, 'proposal_changed');
         const { proposal } = state;
         if (proposal.base !== state.shared.commit) return failure(409, 'revision_changed');
+        if (!proposal.reasons.length) return failure(409, 'proposal_changed');
         const result = await workspace(proposal.base, proposal.source, context => send(context, proposal, expires));
         if (result.status === 200) await finish(candidate, true);
         return result;

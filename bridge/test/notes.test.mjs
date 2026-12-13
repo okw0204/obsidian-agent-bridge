@@ -677,6 +677,31 @@ test('Adding a PC-edited path to a new draft requires approval and keeps the fir
   assert.equal(remoteHead(), pc);
 });
 
+test('A rejected automatic push survives loss of the confirmation fetch', async t => {
+  const { edit, get, initialCommit, receivePack, reconnectRemote, remoteHead } = await fixture(t, false, [], undefined, true);
+  await receivePack('mv "$1" "$(dirname "$1")/disconnected.git"; exit 1');
+  assert.equal((await edit(initialCommit, [{ op: 'append', path: livePath, text: 'AI' }])).status, 503);
+  await reconnectRemote();
+  const { candidate } = (await get('/api/proposal')).body;
+  assert.equal((await get('/api/proposal', { candidate, path: livePath })).body.text, initialText + 'AI');
+  assert.equal(remoteHead(), initialCommit);
+});
+
+test('Restoring a temporarily omitted path cannot bypass a PC conflict', async t => {
+  const { edit, get, initialCommit, publish, remoteHead } = await fixture(t, false, [], undefined, true);
+  const ops = [livePath, relatedPath].map(path => ({ op: 'append', path, text: 'AI' }));
+  await edit(initialCommit, [ops[0], { op: 'delete', path: relatedPath }]);
+  async function revise(commit, operations) {
+    const { candidate } = (await get('/api/proposal')).body;
+    assert.equal((await edit(commit, operations, undefined, candidate)).body.error, 'approval_required');
+  }
+  await revise(await publish(unlinkedPath, 'one'), [ops[0]]);
+  await revise(await publish(relatedPath, 'PC'), [ops[0]]);
+  const pc = await publish(unlinkedPath, 'two');
+  await revise(pc, ops);
+  assert.equal(remoteHead(), pc);
+});
+
 test('An automatic resubmission is recognized after losing the confirmation fetch', async t => {
   const { edit, publish, get, initialCommit, remoteHead, postReceive, reconnectRemote } = await fixture(t, false, [], undefined, true);
   await edit(initialCommit, [{ op: 'delete', path: livePath }]);
@@ -707,6 +732,11 @@ test('The owner can identify a merge destination even when only its source chang
   assert.equal((await edit(latest, [{ op: 'append', path: target, text: '解消' }], undefined, body.candidate)).body.error,
     'approval_required');
   assert.equal((await get('/api/proposal', { candidate: body.candidate, path: source })).body.deleted, true);
+  assert.equal((await get('/api/proposal', { candidate: body.candidate, path: target })).body.text, '同じ本文');
+  const next = await publish(source, '再作成');
+  const { candidate } = (await get('/api/proposal')).body;
+  assert.equal((await edit(next, [{ op: 'merge', from: source, path: target, text: '同じ本文' }], undefined, candidate)).body.error,
+    'approval_required');
 });
 
 test('After a lost confirmation the owner sees publication, not a proposal that can be discarded', async t => {

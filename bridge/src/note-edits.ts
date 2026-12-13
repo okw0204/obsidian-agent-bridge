@@ -90,14 +90,23 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     await local('update-ref', '-d', originalRef(candidate));
   }
 
-  async function inspect(): Promise<QueueState> {
-    const candidate = await resolveRef(pendingRef);
-    if (!candidate) return { status: 'none' };
+  function targets(paths: string[], merges: { path: string }[]) {
+    return new Set([...paths, ...merges.map(op => op.path)]);
+  }
+
+  async function readDraft(candidate: string) {
     const [base, message] = (await local('show', '-s', '--format=%P%n%B', candidate)).split('\n');
     const info = metadata.parse(JSON.parse(message!));
     const paths = (await local('diff-tree', '-r', '--no-renames', '--name-only', '-z', base!, candidate)).split('\0');
     paths.pop();
     if (info.branch !== branch || !paths.length) throw new Error('変更案と現在の共有設定が一致しません');
+    return { base: base!, info, paths };
+  }
+
+  async function inspect(): Promise<QueueState> {
+    const candidate = await resolveRef(pendingRef);
+    if (!candidate) return { status: 'none' };
+    const { base, info, paths } = await readDraft(candidate);
     // A push can succeed even if the subsequent fetch or local ref cleanup failed.
     const shared = await snapshot();
     if (shared.commit !== base && await inHistory(candidate, shared.commit)) {
@@ -105,14 +114,17 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       return { status: 'published', candidate };
     }
     const first = await resolveRef(originalRef(candidate));
-    const original = first ? { candidate: first, paths: (await local('diff-tree', '-r', '--no-renames',
-      '--name-only', '-z', `${first}^`, first)).split('\0').slice(0, -1) } : undefined;
+    let original;
+    if (first) {
+      const draft = await readDraft(first);
+      original = { candidate: first, paths: [...targets(draft.paths, draft.info.merges)] };
+    }
     if (paths.some(path => !allowed.has(path)) || original?.paths.some(path => !allowed.has(path))
       || info.merges.some(op => !allowed.has(op.path) || !allowed.has(op.from))) {
       return { status: 'restricted', candidate };
     }
     return { status: 'pending', shared, proposal: {
-      base: base!, candidate, paths, source: info.source, reasons: info.reasons, merges: info.merges, original,
+      base, candidate, paths, source: info.source, reasons: info.reasons, merges: info.merges, original,
       conflicted: info.conflicted,
     } };
   }
@@ -270,11 +282,14 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       }
       if (paths.length !== changed.size) return failure(409, 'unexpected_diff');
       if (previous) {
-        const affected = [...previous.paths, ...previous.merges.map(op => op.path)];
-        if (!affected.some(path => changed.has(path))) return failure(409, 'proposal_changed');
+        const prior = targets(previous.paths, previous.merges);
+        const original = previous.original?.paths ?? [...prior];
+        const current = targets(paths, merges);
+        for (const path of original) prior.add(path);
+        if (![...current].some(path => prior.has(path))) return failure(409, 'proposal_changed');
         if (previous.conflicted || await git('--literal-pathspecs', 'diff-tree', '-r', '--name-only', '-z',
-          previous.base, commit, '--', ...affected, ...paths, ...merges.map(op => op.path))) reasons.add(conflict);
-        if ((previous.original ?? previous).paths.some(path => !changed.has(path))) reasons.add('変更対象の一部を取り下げ');
+          previous.base, commit, '--', ...prior, ...current)) reasons.add(conflict);
+        if (original.some(path => !current.has(path))) reasons.add('変更対象の一部を取り下げ');
       }
       // Git lists both paths of the same moved note.
       if (paths.length - (move ? 1 : 0) >= 10) reasons.add('10 ノート以上の変更');
@@ -284,12 +299,11 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       const candidate = (await git('-c', 'commit.gpgSign=false', 'commit-tree', tree, '-p', commit, '-m', message)).trim();
       // Keep the first draft reachable locally without publishing it as a merge parent.
       if (previous) await git('update-ref', originalRef(candidate), previous.original?.candidate ?? previous.candidate);
-      if (previous || reasons.size) await git('update-ref', pendingRef, candidate, resolve ?? '');
+      await git('update-ref', pendingRef, candidate, resolve ?? '');
       if (previous?.original) await git('update-ref', '-d', originalRef(previous.candidate));
       if (reasons.size) return failure(409, 'approval_required');
       const result = await send(context, { base: commit, candidate, paths, source });
-      if (result.status === 409 && !previous) await git('update-ref', pendingRef, candidate, '');
-      if (result.status === 200 && previous) await finish(candidate, false);
+      if (result.status === 200) await finish(candidate, false);
       return result;
     });
   }

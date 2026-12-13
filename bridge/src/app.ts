@@ -1,7 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import express from 'express';
-import { gitNotes, MAX_LINK_SOURCE_BYTES, MAX_READ_BYTES, NoteReadError, type ByteRange, type NoteSnapshot } from './git-notes.js';
+import { gitNotes, MAX_LINK_SOURCE_BYTES, MAX_READ_BYTES, NoteReadError, safePath, type ByteRange, type NoteSnapshot } from './git-notes.js';
 import { mountChatGPT, type ChatGPTConfig } from './chatgpt.js';
 import { relatedPaths } from './note-links.js';
 import { noteEdits } from './note-edits.js';
@@ -13,17 +13,13 @@ export interface ReadConfig {
   repo: string;
   branch: string;
   allowedPaths: readonly string[];
+  moveVault?: string;
   allowedAttachments?: readonly string[];
   museToken: string;
   museWriteToken?: string;
   chatgpt?: ChatGPTConfig;
   chatgptWrite?: boolean;
   owner?: OwnerConfig;
-}
-
-function safePath(value: unknown): value is string {
-  return typeof value === 'string' && value.isWellFormed() && !/[\\:\x00-\x1f\x7f]/.test(value)
-    && value.split('/').every(part => part !== '' && !part.startsWith('.'));
 }
 
 function unsigned(value: unknown): number | undefined {
@@ -52,7 +48,7 @@ export function createApp(config: ReadConfig) {
   const key = tokenHash(config.museToken);
   const writeKey = config.museWriteToken === undefined ? undefined : tokenHash(config.museWriteToken);
   const snapshot = gitNotes(config.repo, config.branch);
-  const edits = noteEdits(config.repo, config.branch, allowed, snapshot);
+  const edits = noteEdits(config.repo, config.branch, allowed, snapshot, config.moveVault, [...attachments]);
   const app = express();
   app.disable('x-powered-by');
   app.disable('etag');

@@ -87,7 +87,7 @@ function twoPagePdf() {
 }
 
 const museWriteToken = 'local-write-acceptance-token-not-a-secret';
-async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttachments, writable = false) {
+async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttachments, writable = false, moveVault) {
   const root = await mkdtemp(join(tmpdir(), 'muse-notes-'));
   let server;
   t.after(async () => {
@@ -150,6 +150,7 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
   const chatgpt = chatgptEnabled ? { origin: baseUrl, database: join(root, 'oauth.sqlite'),
     connectionKey: 'b'.repeat(64), redirectUri: `${baseUrl}/client-callback` } : undefined;
   const app = (excluded = []) => createApp({
+    moveVault: moveVault ?? join(root, 'scratch'),
     owner: writable ? { origin: baseUrl, userId: '12345', clientId: 'local-client', clientSecret: 'a'.repeat(40) } : undefined,
     repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath, unlinkedPath, relatedPath, ...extraPaths]
       .filter(path => !excluded.includes(path)), museToken, chatgpt,
@@ -160,6 +161,65 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
   return {
     initialCommit,
     baseUrl, chatgpt,
+    async enableMoves({ corrupt = false } = {}) {
+      const vault = join(root, 'scratch');
+      await mkdir(vault);
+      await writeFile(join(root, 'obsidian'), `#!/usr/bin/env node
+import { appendFileSync, readdirSync, readFileSync, renameSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
+const vault = ${JSON.stringify(vault)};
+const [, , name, command, a, b] = process.argv;
+if (name !== 'vault=scratch') process.exit(1);
+const paths = readdirSync(vault, { recursive: true, withFileTypes: true }).filter(e => e.isFile())
+  .map(e => join(e.parentPath, e.name).slice(vault.length + 1));
+const files = paths.filter(p => p.endsWith('.md'));
+if (files.includes(${JSON.stringify(invisiblePath)})) process.exit(1);
+if (command === 'move') {
+  renameSync(join(vault, a.slice(5)), join(vault, b.slice(3)));
+  if (${corrupt}) appendFileSync(join(vault, b.slice(3)), 'unexpected change');
+} else if (command === 'eval') {
+  const notes = files.map(path => ({ path, text: readFileSync(join(vault, path), 'utf8') }));
+  for (const note of notes) {
+    const links = Array.from(note.text.matchAll(/\\[\\[([^|\\]]+)(?:\\|[^\\]]+)?\\]\\]/g), m => ({
+      original: m[0], link: m[1], position: { start: { offset: m.index }, end: { offset: m.index + m[0].length } },
+    }));
+    const position = m => ({ start: { offset: m.index }, end: { offset: m.index + m[0].length } });
+    const referenceLinks = Array.from(note.text.matchAll(/^\\[([^\\]]+)\\]: (\\S+)/gm),
+      m => ({ id: m[1], link: m[2], position: position(m) }));
+    const embeds = Array.from(note.text.matchAll(/!\\[.*?\\]\\(([^)]+)\\)/g),
+      m => ({ original: m[0], link: m[1], position: position(m) }));
+    const front = /^---\\nrelated: "(\\[\\[([^\\]]+)\\]\\])".*\\n---/.exec(note.text);
+    note.cache = { text: note.text, links: front ? links.filter(l => l.position.start.offset >= front[0].length) : links,
+      referenceLinks, embeds, frontmatterPosition: front && position(front),
+      frontmatterLinks: front && [{ original: front[1], link: front[2] }] };
+  }
+  const app = {
+    vault: { adapter: { getBasePath: () => vault }, getMarkdownFiles: () => notes,
+      getFiles: () => paths.map(path => ({ path })), read: file => file.text },
+    metadataCache: {
+      getFileCache: file => file.cache,
+      getFirstLinkpathDest(name, source) {
+        name = decodeURIComponent(name);
+        if (name.startsWith('.')) name = join(dirname(source), name);
+        const path = paths.find(p => p === name || p === name + '.md') ?? paths.find(p => p.endsWith('/' + name + '.md'));
+        return path && { path };
+      },
+    },
+  };
+  const obsidian = {
+    parseLinktext: link => ({ path: link.split('#')[0], subpath: link.slice(link.split('#')[0].length) }),
+    resolveSubpath: ({ text }, part) => text.includes(part.startsWith('#^') ? part.slice(1) : '# ' + part.slice(1)),
+  };
+  const require = createRequire(import.meta.url);
+  const output = await runInNewContext(a.slice(5), { app, require: id => id === 'obsidian' ? obsidian : require(id) });
+  console.log('=> ' + output);
+} else process.exit(1);`, { mode: 0o700 });
+      const previous = process.env.PATH;
+      process.env.PATH = root + ':' + previous;
+      t.after(() => { process.env.PATH = previous; });
+    },
     async restart(excluded) {
       await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
       server = createServer(app(excluded));
@@ -225,6 +285,113 @@ fi
     return { status: response.status, body: response.ok ? await response.json() : await response.text() };
   }
 }
+
+test('Muse moves a note and repairs heading and block links without copying private notes', async t => {
+  const shadow = `Archive/${livePath}`;
+  const { enableMoves, edit, publish, remoteGit, remoteHead } = await fixture(t, false, [shadow], undefined, true);
+  await enableMoves();
+  await publish(shadow, initialText);
+  await publish(livePath, initialText + '本文 ^id\n');
+  const commit = await publish(relatedPath, '[[Notes/共有🚲#共有ノート|別名]] [[Notes/共有🚲#^id]] [[Future]]');
+  const move = { op: 'move', path: livePath, to: missingPath };
+  assert.equal((await edit(commit, [{ ...move, to: invisiblePath }])).status, 404);
+  assert.equal((await edit(commit, [{ ...move, command: 'delete' }])).status, 400);
+  assert.equal((await edit(commit, [{ ...move, to: relatedPath }])).status, 409);
+  assert.equal(remoteHead(), commit);
+  const result = await edit(commit, [move]);
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(remoteGit('show', `${branch}:${missingPath}`), initialText + '本文 ^id');
+  assert.match(remoteGit('show', `${branch}:${relatedPath}`),
+    /^\[\[(?:\.\.\/)?Notes\/Missing#共有ノート\|別名\]\] \[\[(?:\.\.\/)?Notes\/Missing#\^id\]\] \[\[Future\]\]$/);
+  assert.equal(remoteGit('show', `${branch}:${invisiblePath}`), privateText);
+});
+
+test('Moving preserves attachment and reference links and ignores a duplicate in a YAML comment', async t => {
+  const to = 'Archive/New.md';
+  const { enableMoves, publish, edit, remoteGit } = await fixture(t, false, [to], [imagePath], true);
+  await enableMoves();
+  const front = '---\nrelated: "[[Future]]" # [[Future]]\n---\n';
+  await publish(livePath, front + '# Title\n![image](./pixel.png)');
+  const commit = await publish(relatedPath, '[Read][id]\n\n[id]: ../Notes/共有🚲.md#Title');
+  const result = await edit(commit, [{ op: 'move', path: livePath, to }]);
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(remoteGit('show', `${branch}:${to}`), front + '# Title\n![image](../Notes/pixel.png)');
+  assert.equal(remoteGit('show', `${branch}:${relatedPath}`), '[Read][id]\n\n[id]: ./New.md#Title');
+  assert.equal(remoteGit('rev-parse', `${branch}:${imagePath}`), remoteGit('rev-parse', `${commit}:${imagePath}`));
+});
+
+test('A new same-name candidate pins the original target even if the CLI still picks it', async t => {
+  const to = 'Z/共有🚲.md';
+  const { enableMoves, publish, edit, remoteGit } = await fixture(t, false, [to], undefined, true);
+  await enableMoves();
+  const commit = await publish(unlinkedPath, '[[共有🚲]]');
+  const result = await edit(commit, [{ op: 'move', path: relatedPath, to }]);
+  assert.equal(result.status, 200);
+  assert.equal(remoteGit('show', `${branch}:${unlinkedPath}`), '[[../Notes/共有🚲]]');
+});
+
+test('Official Obsidian CLI preserves references through REST and Git',
+  { skip: !process.env.BRIDGE_TEST_MOVE_VAULT }, async t => {
+    const to = 'Archive/Renamed.md';
+    const shadow = `Other/${livePath}`;
+    const { publish, edit, remoteGit } = await fixture(t, false, [to, shadow], [imagePath], true, process.env.BRIDGE_TEST_MOVE_VAULT);
+    await publish(shadow, initialText);
+    const front = '---\nrelated: "[[Future]]" # [[Future]]\n---\n';
+    await publish(livePath, front + '# Title\n本文 ^id\n![image](./pixel.png)');
+    const commit = await publish(relatedPath, '[[Notes/共有🚲#^id]]\n\n[Read][id]\n\n[id]: ../Notes/共有🚲.md#Title');
+    const result = await edit(commit, [{ op: 'move', path: livePath, to }]);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    const moved = remoteGit('show', `${branch}:${to}`);
+    assert.ok(moved.startsWith(front));
+    const image = /!\[image\]\(([^)]+)\)/.exec(moved)?.[1];
+    assert.ok(image);
+    // A unique basename is also a valid Obsidian destination.
+    const resolved = image === 'pixel.png' ? imagePath : image.startsWith('.') ? join(dirname(to), image) : image;
+    assert.equal(resolved, imagePath);
+    assert.match(remoteGit('show', `${branch}:${relatedPath}`), /Renamed.*#\^id[\s\S]*Renamed.*#Title/);
+  });
+
+test('Unexpected changes on Obsidian reread never reach the shared branch', async t => {
+  const { enableMoves, edit, remoteHead, initialCommit } = await fixture(t, false, [], undefined, true);
+  await enableMoves({ corrupt: true });
+  const result = await edit(initialCommit, [{ op: 'move', path: livePath, to: missingPath }]);
+  assert.equal(result.status, 503);
+  assert.equal(remoteHead(), initialCommit);
+});
+
+test('An ambiguous same-name link asks for clarification before sending', async t => {
+  const other = 'Other/共有🚲.md';
+  const { enableMoves, publish, edit, remoteHead } = await fixture(t, false, [other], undefined, true);
+  await enableMoves();
+  await publish(other, initialText);
+  const commit = await publish(relatedPath, '[[共有🚲#共有ノート]]');
+  const result = await edit(commit, [{ op: 'move', path: livePath, to: missingPath }]);
+  assert.equal(result.status, 409);
+  assert.equal(result.body.error, 'link_confirmation_required');
+  assert.ok(result.body.question.includes(relatedPath) && result.body.question.includes('共有🚲'));
+  assert.equal(remoteHead(), commit);
+});
+
+for (const count of [9, 10]) test(`Move counts ${count} notes including related changes`, async t => {
+  const paths = Array.from({ length: count - 1 }, (_, i) => `Archive/Ref${i}.md`);
+  const to = 'Archive/Moved.md';
+  const { enableMoves, initialCommit, edit, remoteHead, baseUrl, remoteGit } =
+    await fixture(t, false, [...paths, to], undefined, true);
+  await enableMoves();
+  const created = await edit(initialCommit, paths.map(path => ({ op: 'create', path, text: '[[Notes/共有🚲]]' })));
+  const commit = created.body.commit;
+  const moved = await edit(commit, [{ op: 'move', path: livePath, to }]);
+  if (count === 10) {
+    assert.equal(moved.body.error, 'approval_required');
+    assert.equal(remoteHead(), commit);
+    const { open, decide } = await ownerLogin(t, baseUrl);
+    const { ticket, html } = await open();
+    assert.ok(html.includes(to) && html.includes(paths.at(-1)));
+    assert.equal((await decide(ticket, 'approve')).status, 200);
+  } else assert.equal(moved.status, 200);
+  assert.equal(remoteGit('show', `${branch}:${to}`), initialText.trim());
+  for (const path of paths) assert.match(remoteGit('show', `${branch}:${path}`), /Moved/);
+});
 
 test('Muse publishes an isolated batch and rejects stale, excluded and read-only edits', async t => {
   const { initialCommit, edit, getNote, remoteHead, remoteGit, publish } = await fixture(t, false, [], undefined, true);
@@ -750,7 +917,8 @@ test('Muse reads only permitted images and individual PDF pages without changing
 });
 
 for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} with explicitly granted scope and OAuth survives restart and revocation`, async t => {
-  const { baseUrl, chatgpt, get, getNote, publish, restart, remoteHead } = await fixture(t, true, [archivedPrivatePath, nestedPath], [imagePath, pdfPath], true);
+  const { baseUrl, chatgpt, get, getNote, publish, restart, remoteHead, enableMoves } =
+    await fixture(t, true, [archivedPrivatePath, nestedPath], [imagePath, pdfPath], true);
   const resource = `${baseUrl}/mcp`;
   const request = (path, options = {}) => fetch(new URL(path, baseUrl), {
     redirect: 'manual', signal: AbortSignal.timeout(4000), ...options,
@@ -908,12 +1076,18 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
     assert.deepEqual(rangedNote, (await getNote(largePath, { range })).body);
     assert.equal(Buffer.from(rangedNote.data, 'base64').subarray(0, 18).toString(),
       '---\r\nstatus: OAuth');
+    await enableMoves();
+    const moved = await tool(next.access_token, 'edit_notes', {
+      commit: remoteHead(), operations: [{ op: 'move', path: relatedPath, to: missingPath }],
+    });
+    assert.equal(moved.isError, false, JSON.stringify(moved.body));
+    assert.equal((await result(next.access_token, missingPath)).text, relatedText);
     const deletion = { commit: remoteHead(), operations: [{ op: 'delete', path: livePath }] };
     assert.equal((await tool(next.access_token, 'edit_notes', deletion)).body.error, 'approval_required');
     const pending = (await tool(next.access_token, 'read_proposal', {})).body;
     assert.equal(pending.source, 'chatgpt');
     assert.equal((await tool(next.access_token, 'read_proposal', { candidate: pending.candidate, path: livePath })).body.deleted, true);
-    assert.deepEqual(await result(next.access_token, livePath), note);
+    assert.deepEqual(await result(next.access_token, livePath), { ...note, commit: deletion.commit });
     assert.equal(remoteHead(), deletion.commit);
   } else {
     const call = await mcp(next.access_token, 'tools/call', { name: 'edit_notes', arguments: args });

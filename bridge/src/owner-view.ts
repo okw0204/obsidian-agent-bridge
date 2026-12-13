@@ -78,7 +78,7 @@ export function review(data: {
 } | null, ticket: string, receipt: string): string {
   const stale = !data || data.current !== data.base;
   const details = !data ? '<p class="warning">許可リスト外のノートが含まれるため、この変更案は表示・承認できません。</p>' : `
-${stale ? '<p class="warning">共有状態が基準版から変わったため、この変更案は承認できません。</p>' : ''}
+${stale ? '<p class="warning">共有状態が変わったため、承認できません。AI に最新版をもとに案を作り直すよう依頼するか、取り消してください。</p>' : ''}
 <p>${data.source === 'muse' ? 'Muse' : 'ChatGPT'} の変更案です。まだ共有先には反映していません。</p>
 <details>
   <summary>基準版と変更案の commit</summary>

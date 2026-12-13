@@ -229,7 +229,8 @@ if (command === 'move') {
     },
     getNote: (path, { range = {}, ...options } = {}) => get('/api/note', { path, ...range }, options),
     get,
-    async publish(path, text) {
+    async publish(path, text, sync = false) {
+      if (sync) git(work, 'pull', '--ff-only', '--quiet', 'origin', branch);
       if (text === undefined) await rm(join(work, path));
       else {
         const file = join(work, path);
@@ -262,10 +263,10 @@ fi
     async postReceive(script) {
       await writeFile(join(remote, 'hooks', 'post-receive'), `#!/bin/sh\n${script}\n`, { mode: 0o700 });
     },
-    async edit(commit, operations, token = museWriteToken) {
+    async edit(commit, operations, token = museWriteToken, resolve) {
       const response = await fetch(`${baseUrl}/api/notes/edit`, {
         method: 'POST', headers: { connection: 'close', authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ commit, operations }),
+        body: JSON.stringify({ commit, operations, resolve }),
       });
       return { status: response.status, body: await response.json() };
     },
@@ -442,13 +443,15 @@ test('Approval recognizes body text after an empty Properties block', async t =>
 });
 
 test('A normal push refuses a rewind between the last fetch and the remote advertisement', async t => {
-  const { initialCommit, edit, publish, remoteHead, receivePack } = await fixture(t, false, [], undefined, true);
+  const { initialCommit, edit, publish, remoteHead, receivePack, get } = await fixture(t, false, [], undefined, true);
   const commit = await publish(livePath, 'PC update\n');
   await receivePack(`git -C "$1" update-ref refs/heads/${branch} ${initialCommit} ${commit} || exit 1
 exec git receive-pack "$@"`);
   assert.deepEqual(await edit(commit, [{ op: 'append', path: livePath, text: 'AI update\n' }]),
     { status: 409, body: { error: 'revision_changed' } });
   assert.equal(remoteHead(), initialCommit);
+  const { candidate } = (await get('/api/proposal')).body;
+  assert.equal((await get('/api/proposal', { candidate, path: livePath })).body.text, 'PC update\nAI update\n');
 });
 
 test('A published edit is reported as superseded when the shared note changes before confirmation', async t => {
@@ -614,6 +617,47 @@ test('Rejection, cancellation and expiration never authorize a later proposal or
   assert.equal((await decide(fresh, 'approve')).status, 409);
   assert.equal(remoteHead(), latest);
   assert.equal((await edit(latest, [{ op: 'append', path: relatedPath, text: '続き' }])).status, 200);
+});
+
+test('A conflict resolution needs fresh approval even after an unrelated update during push', async t => {
+  const { edit, publish, get, getNote, baseUrl, initialCommit, remoteHead, receivePack, remoteGit } =
+    await fixture(t, false, [], undefined, true);
+  const { open, decide } = await ownerLogin(t, baseUrl);
+  await edit(initialCommit, [{ op: 'delete', path: livePath }]);
+  const proposal = async () => (await get('/api/proposal')).body;
+  const old = await proposal();
+  const pc = await publish(livePath, 'PC\n');
+  assert.equal((await edit(pc, [{ op: 'append', path: relatedPath, text: 'other' }], undefined, old.candidate)).body.error,
+    'proposal_changed');
+  const ops = [{ op: 'append', path: livePath, text: 'AI\n' }];
+  assert.equal((await edit(pc, ops, undefined, old.candidate)).body.error, 'approval_required');
+  const resolved = await proposal();
+  assert.equal(resolved.base, pc);
+  assert.deepEqual(resolved.reasons, ['競合の解消']);
+  assert.equal((await edit(pc, ops, undefined, old.candidate)).body.error, 'proposal_changed');
+  assert.equal((await getNote(livePath)).body.text, 'PC\n');
+  const page = await open();
+  assert.match(page.html, /PC\nAI/);
+  await receivePack(`set -e
+cd "$1"
+export GIT_INDEX_FILE="$PWD/temporary-index"
+git read-tree ${pc}
+oid=$(printf unrelated | git hash-object -w --stdin)
+git update-index --add --cacheinfo "100644,$oid,${unlinkedPath}"
+next=$(git -c user.name=PC -c user.email=pc@example.org commit-tree "$(git write-tree)" -p ${pc} -m PC)
+git update-ref refs/heads/${branch} "$next" ${pc}
+exec git receive-pack .`);
+  assert.equal((await decide(page.ticket, 'approve')).status, 409);
+  const latest = remoteHead();
+  assert.notEqual(latest, pc);
+  await receivePack('exec git receive-pack "$@"');
+  assert.equal((await edit(latest, ops, undefined, resolved.candidate)).body.error, 'approval_required');
+  assert.equal((await decide(page.ticket, 'approve')).status, 409);
+  assert.equal(remoteHead(), latest);
+  assert.equal((await decide((await open()).ticket, 'approve')).status, 200);
+  assert.equal(remoteGit('rev-parse', 'refs/heads/' + branch + '^'), latest);
+  assert.equal((await getNote(livePath)).body.text, 'PC\nAI\n');
+  assert.equal((await edit(remoteHead(), ops)).status, 200);
 });
 
 test('The owner can identify a merge destination even when only its source changes', async t => {
@@ -1089,6 +1133,16 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
     assert.equal((await tool(next.access_token, 'read_proposal', { candidate: pending.candidate, path: livePath })).body.deleted, true);
     assert.deepEqual(await result(next.access_token, livePath), { ...note, commit: deletion.commit });
     assert.equal(remoteHead(), deletion.commit);
+    const pc = await publish(livePath, 'PC\n', true);
+    const resolution = await tool(next.access_token, 'edit_notes', { commit: pc, resolve: pending.candidate,
+      operations: [{ op: 'append', path: livePath, text: 'AI\n' }] });
+    assert.equal(resolution.body.error, 'approval_required');
+    assert.equal(remoteHead(), pc);
+    const { open, decide } = await ownerLogin(t, baseUrl);
+    assert.equal((await decide((await open()).ticket, 'cancel')).status, 200);
+    assert.equal(remoteHead(), pc);
+    assert.equal((await tool(next.access_token, 'edit_notes', { commit: pc,
+      operations: [{ op: 'append', path: livePath, text: 'next' }] })).isError, false);
   } else {
     const call = await mcp(next.access_token, 'tools/call', { name: 'edit_notes', arguments: args });
     const outcome = await call.json();

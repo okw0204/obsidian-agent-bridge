@@ -13,8 +13,11 @@ import { UnclearLink } from './move-links.js';
 const exec = promisify(execFile);
 const fields = { path: z.string(), text: z.string().refine(text => text.isWellFormed() && !text.includes('\0')) };
 const offset = z.number().int().nonnegative();
+const revision = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+const conflict = '競合の解消';
 export const editSchema = z.strictObject({
-  commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  commit: revision,
+  resolve: revision.optional(),
   operations: z.array(z.discriminatedUnion('op', [
     z.strictObject({ op: z.literal('create'), ...fields }),
     z.strictObject({ op: z.literal('append'), ...fields }),
@@ -119,15 +122,17 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     }
   }
 
-  async function publish({ commit, operations }: Edit, source: Source) {
+  async function publish({ commit, operations, resolve }: Edit, source: Source) {
     const move = operations.find(op => op.op === 'move');
     if (move && (operations.length !== 1 || move.path === move.to)) return failure(400, 'invalid_edit');
     if ((move && !allowed.has(move.to)) || operations.some(op => !allowed.has(op.path) || (op.op === 'merge' && !allowed.has(op.from)))) {
       return failure(404, 'not_found');
     }
     const state = await inspect();
-    if (state.status === 'pending' || state.status === 'restricted') return failure(409, 'approval_pending');
-    const view = await snapshot();
+    const previous = state.status === 'pending' ? state.proposal : undefined;
+    if (state.status === 'restricted' || (previous && !resolve)) return failure(409, 'approval_pending');
+    if (resolve && (previous?.candidate !== resolve || previous.base === commit)) return failure(409, 'proposal_changed');
+    const view = state.status === 'pending' ? state.shared : await snapshot();
     if (view.commit !== commit) return failure(409, 'revision_changed');
     return workspace(commit, source, async context => {
       const { git, work } = context;
@@ -158,6 +163,11 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       }
       const grouped = Map.groupBy(operations, op => op.path);
       const reasons = new Set<string>();
+      if (previous) {
+        const affected = [...previous.paths, ...previous.merges.map(op => op.path)];
+        if (previous.reasons.includes(conflict) || await git('--literal-pathspecs', 'diff-tree', '-r',
+          '--name-only', '-z', previous.base, commit, '--', ...affected)) reasons.add(conflict);
+      }
       const merges = [];
       for (const op of operations) {
         if (op.op !== 'merge') continue;
@@ -254,17 +264,25 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
         paths.push(path);
       }
       if (paths.length !== changed.size) return failure(409, 'unexpected_diff');
+      if (previous && !previous.paths.some(path => changed.has(path))) return failure(409, 'proposal_changed');
+      if (previous && previous.paths.some(path => !changed.has(path))) reasons.add('変更対象の一部を取り下げ');
       // Git lists both paths of the same moved note.
       if (paths.length - (move ? 1 : 0) >= 10) reasons.add('10 ノート以上の変更');
       // The random batch ID makes even an identical resubmission a new approval target.
-      const message = reasons.size ? JSON.stringify({ source, branch, reasons: [...reasons], merges, id: randomUUID() })
-        : `Publish note edit (${source})`;
+      const message = JSON.stringify({ source, branch, reasons: [...reasons], merges, id: randomUUID() });
       const candidate = (await git('-c', 'commit.gpgSign=false', 'commit-tree', tree, '-p', commit, '-m', message)).trim();
       if (reasons.size) {
-        await git('update-ref', pendingRef, candidate, '');
+        await git('update-ref', pendingRef, candidate, resolve ?? '');
         return failure(409, 'approval_required');
       }
-      return send(context, { base: commit, candidate, paths, source });
+      const result = await send(context, { base: commit, candidate, paths, source });
+      if (result.status === 409) {
+        // The remote advanced after validation. Keep the exact bytes for comparison.
+        await git('update-ref', pendingRef, candidate, resolve ?? '');
+      } else if (result.status === 200 && resolve) {
+        await finish(resolve, false);
+      }
+      return result;
     });
   }
 

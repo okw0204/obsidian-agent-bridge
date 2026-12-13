@@ -57,6 +57,7 @@ function ambiguity(link: Link, before: Snapshot, attachments: ReadonlySet<string
   try { name = decodeURIComponent(name); } catch { /* A literal percent is also a filename character. */ }
   name = withoutMd(name).toLowerCase();
   if (!name || /^(?:\/|\.\.?\/)/.test(name)) return false;
+  if (name.includes('/') && link.target && withoutMd(link.target).toLowerCase() === name) return false;
   const matches = (path: string) => {
     path = withoutMd(path).toLowerCase();
     return path === name || path.endsWith(`/${name}`);

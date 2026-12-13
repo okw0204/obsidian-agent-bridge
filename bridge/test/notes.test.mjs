@@ -287,8 +287,10 @@ fi
 }
 
 test('Muse moves a note and repairs heading and block links without copying private notes', async t => {
-  const { enableMoves, edit, publish, remoteGit, remoteHead } = await fixture(t, false, [], undefined, true);
+  const shadow = `Archive/${livePath}`;
+  const { enableMoves, edit, publish, remoteGit, remoteHead } = await fixture(t, false, [shadow], undefined, true);
   await enableMoves();
+  await publish(shadow, initialText);
   await publish(livePath, initialText + '本文 ^id\n');
   const commit = await publish(relatedPath, '[[Notes/共有🚲#共有ノート|別名]] [[Notes/共有🚲#^id]] [[Future]]');
   const move = { op: 'move', path: livePath, to: missingPath };
@@ -331,12 +333,21 @@ test('A new same-name candidate pins the original target even if the CLI still p
 test('Official Obsidian CLI preserves references through REST and Git',
   { skip: !process.env.BRIDGE_TEST_MOVE_VAULT }, async t => {
     const to = 'Archive/Renamed.md';
-    const { publish, edit, remoteGit } = await fixture(t, false, [to], [imagePath], true, process.env.BRIDGE_TEST_MOVE_VAULT);
-    await publish(livePath, '# Title\n本文 ^id\n![image](./pixel.png)');
+    const shadow = `Other/${livePath}`;
+    const { publish, edit, remoteGit } = await fixture(t, false, [to, shadow], [imagePath], true, process.env.BRIDGE_TEST_MOVE_VAULT);
+    await publish(shadow, initialText);
+    const front = '---\nrelated: "[[Future]]" # [[Future]]\n---\n';
+    await publish(livePath, front + '# Title\n本文 ^id\n![image](./pixel.png)');
     const commit = await publish(relatedPath, '[[Notes/共有🚲#^id]]\n\n[Read][id]\n\n[id]: ../Notes/共有🚲.md#Title');
     const result = await edit(commit, [{ op: 'move', path: livePath, to }]);
     assert.equal(result.status, 200, JSON.stringify(result.body));
-    assert.match(remoteGit('show', `${branch}:${to}`), /Notes\/pixel\.png/);
+    const moved = remoteGit('show', `${branch}:${to}`);
+    assert.ok(moved.startsWith(front));
+    const image = /!\[image\]\(([^)]+)\)/.exec(moved)?.[1];
+    assert.ok(image);
+    // A unique basename is also a valid Obsidian destination.
+    const resolved = image === 'pixel.png' ? imagePath : image.startsWith('.') ? join(dirname(to), image) : image;
+    assert.equal(resolved, imagePath);
     assert.match(remoteGit('show', `${branch}:${relatedPath}`), /Renamed.*#\^id[\s\S]*Renamed.*#Title/);
   });
 

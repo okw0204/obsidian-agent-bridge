@@ -97,11 +97,13 @@ export function createApp(config: ReadConfig) {
     }, pinned);
   };
   const readProposal = async ({ path, candidate, offset, limit }: Record<string, unknown>) => {
-    const proposal = await edits.pending();
+    const state = await edits.inspect().catch(() => undefined);
+    if (!state) return { status: 503, body: { error: 'proposal_unavailable' } };
     if (path === undefined && candidate === undefined) {
-      return { status: 200, body: proposal ? { status: 'pending', ...proposal } : { status: 'none' } };
+      return { status: 200, body: state.status === 'pending' ? { status: 'pending', ...state.proposal } : state };
     }
-    if (!proposal || proposal.candidate !== candidate) return { status: 409, body: { error: 'proposal_changed' } };
+    if (state.status !== 'pending' || state.proposal.candidate !== candidate) return { status: 409, body: { error: 'proposal_changed' } };
+    const { proposal } = state;
     if (!allowedNote(path) || !proposal.paths.includes(path)) return { status: 404, body: { error: 'not_found' } };
     const range = offset === undefined && limit === undefined ? {} : { offset, limit, commit: candidate };
     const result = await readNote({ path, ...range }, candidate);

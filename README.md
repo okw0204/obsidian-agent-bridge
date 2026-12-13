@@ -47,7 +47,7 @@ Muse は読み書き用キーで `POST /api/notes/edit` に JSON を送る。Cha
 
 承認待ちの間は新しい編集に `409 approval_pending` を返す。通常のノート取得や検索では引き続き共有状態を確認できる。未公開の案は次の手順で読む。
 
-1. Muse は `GET /api/proposal`、ChatGPT は引数なしの `read_proposal` で状態を確認する。`status` は `none` または `pending`。承認待ちなら基準の `base`、変更案の `candidate`、変更した `paths`、変更元の `source`、承認が必要な理由の `reasons` が返る。
+1. Muse は `GET /api/proposal`、ChatGPT は引数なしの `read_proposal` で状態を確認する。承認待ちなら `status: pending` と基準の `base`、変更案の `candidate`、変更した `paths`、変更元の `source`、承認が必要な理由の `reasons`、統合元と統合先の組 `merges` が返る。待機中の案がなければ `none`、送信結果が不明だった案の反映を今回の照会で確認できた場合は `published` が返る。
 2. 同じ操作に `candidate` と `path` を指定して変更後の内容を読む。削除なら `deleted: true` が返る。大きなノートでは同じ `candidate` に `offset` と `limit` を付けて分割取得する。`proposal_changed` が返ったら一覧を取り直す。
 
 ## スマホで承認・却下・取消しをする

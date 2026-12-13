@@ -25,9 +25,19 @@ export const editSchema = z.strictObject({
 type Edit = z.infer<typeof editSchema>;
 type Source = 'muse' | 'chatgpt';
 type Result = { status: number; body: object };
+export const ownerAction = z.enum(['approve', 'reject', 'cancel']);
+const metadata = z.object({
+  source: z.enum(['muse', 'chatgpt']), reasons: z.array(z.string()), branch: z.string(),
+  merges: z.array(z.object({ from: z.string(), path: z.string() })),
+});
+interface Candidate { base: string; candidate: string; paths: string[]; source: Source }
+type Proposal = Candidate & Pick<z.infer<typeof metadata>, 'merges' | 'reasons'>;
+type QueueState = { status: 'pending'; proposal: Proposal; shared: NoteSnapshot }
+  | { status: 'published'; candidate: string } | { status: 'none' };
+type Action = z.infer<typeof ownerAction>;
 export interface ApprovalQueue {
-  pending(): Promise<{ base: string; candidate: string; paths: string[]; source: Source; reasons: string[] } | undefined>;
-  decide(candidate: string, action: 'approve' | 'reject' | 'cancel', expires: number): Promise<Result>;
+  inspect(): Promise<QueueState>;
+  decide(candidate: string, action: Action, expires: number): Promise<Result>;
 }
 const failure = (status: number, error: string) => ({ status, body: { error } });
 function hasBody(bytes: Buffer) {
@@ -46,27 +56,37 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
   const pendingRef = 'refs/bridge/pending';
   const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1' };
   const local = async (...args: string[]) => (await exec('git', args, { cwd: repo, env: gitEnv, timeout: 15_000 })).stdout;
-  const metadata = z.object({ source: z.enum(['muse', 'chatgpt']), reasons: z.array(z.string()), branch: z.string() });
-
-  async function pending() {
+  async function inspect(): Promise<QueueState> {
     const candidate = await local('rev-parse', '--verify', '--quiet', pendingRef).catch(error => {
       if (error.code === 1 && !error.stderr) return '';
       throw error;
     }).then(value => value.trim());
-    if (!candidate) return;
+    if (!candidate) return { status: 'none' };
+    // A push can succeed even if the subsequent fetch or local ref cleanup failed.
+    const shared = await snapshot();
+    const included = await local('merge-base', '--is-ancestor', candidate, shared.commit).then(() => true, error => {
+      if (error.code === 1) return false;
+      throw error;
+    });
+    if (included) {
+      await local('update-ref', '-d', pendingRef, candidate);
+      return { status: 'published', candidate };
+    }
     const [base, message] = (await local('show', '-s', '--format=%P%n%B', candidate)).split('\n');
     const info = metadata.parse(JSON.parse(message!));
     const paths = (await local('diff-tree', '-r', '--no-renames', '--name-only', '-z', base!, candidate)).split('\0');
     paths.pop();
-    if (info.branch !== branch || !paths.length || paths.some(path => !allowed.has(path))) {
+    if (info.branch !== branch || !paths.length || paths.some(path => !allowed.has(path))
+      || info.merges.some(op => !allowed.has(op.path) || !allowed.has(op.from))) {
       throw new Error('変更案と現在の共有設定が一致しません');
     }
-    return { base: base!, candidate, paths, source: info.source, reasons: info.reasons };
+    return { status: 'pending', shared, proposal: {
+      base: base!, candidate, paths, source: info.source, reasons: info.reasons, merges: info.merges,
+    } };
   }
 
-  type Git = (...args: string[]) => Promise<string>;
-  async function workspace(commit: string, source: Source,
-    run: (git: Git, work: string, env: NodeJS.ProcessEnv) => Promise<Result>) {
+  type Workspace = { git: (...args: string[]) => Promise<string>; work: string; env: NodeJS.ProcessEnv };
+  async function workspace(commit: string, source: Source, run: (context: Workspace) => Promise<Result>) {
     const work = await mkdtemp(join(tmpdir(), 'bridge-edit-'));
     try {
       const env = { ...gitEnv, GIT_INDEX_FILE: join(work, 'index'),
@@ -74,7 +94,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
         GIT_COMMITTER_NAME: 'Obsidian Bridge', GIT_COMMITTER_EMAIL: 'bridge@users.noreply.github.com',
         BRIDGE_PUSH_BASE: commit, BRIDGE_PUSH_REF: shared, BRIDGE_PRE_PUSH: '' };
       const git = async (...args: string[]) => (await exec('git', args, { cwd: repo, env, timeout: 15_000 })).stdout;
-      return await run(git, work, env);
+      return await run({ git, work, env });
     } finally {
       await rm(work, { recursive: true, force: true });
     }
@@ -84,16 +104,19 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     if (operations.some(op => !allowed.has(op.path) || (op.op === 'merge' && !allowed.has(op.from)))) {
       return failure(404, 'not_found');
     }
-    if (await pending()) return failure(409, 'approval_pending');
+    if ((await inspect()).status === 'pending') return failure(409, 'approval_pending');
     const view = await snapshot();
     if (view.commit !== commit) return failure(409, 'revision_changed');
-    return workspace(commit, source, async (git, work, env) => {
+    return workspace(commit, source, async context => {
+      const { git, work } = context;
       const grouped = Map.groupBy(operations, op => op.path);
       const reasons = new Set<string>();
+      const merges = [];
       for (const op of operations) {
         if (op.op !== 'merge') continue;
         if (grouped.has(op.from)) return failure(400, 'invalid_edit');
         grouped.set(op.from, [{ op: 'delete', path: op.from }]);
+        merges.push({ from: op.from, path: op.path });
         reasons.add('ノートの統合');
       }
       // Seed only the private index with the full tree; never materialize excluded blobs.
@@ -183,19 +206,19 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       if (paths.length !== changed.size) return failure(409, 'unexpected_diff');
       if (paths.length >= 10) reasons.add('10 ノート以上の変更');
       // The random batch ID makes even an identical resubmission a new approval target.
-      const message = reasons.size ? JSON.stringify({ source, branch, reasons: [...reasons], id: randomUUID() })
+      const message = reasons.size ? JSON.stringify({ source, branch, reasons: [...reasons], merges, id: randomUUID() })
         : `Publish note edit (${source})`;
       const candidate = (await git('-c', 'commit.gpgSign=false', 'commit-tree', tree, '-p', commit, '-m', message)).trim();
       if (reasons.size) {
         await git('update-ref', pendingRef, candidate, '');
         return failure(409, 'approval_required');
       }
-      return send(git, work, env, commit, candidate, paths, source);
+      return send(context, { base: commit, candidate, paths, source });
     });
   }
 
-  async function send(git: Git, work: string, env: NodeJS.ProcessEnv, commit: string,
-    candidate: string, paths: string[], source: Source, expires?: number) {
+  async function send({ git, work, env }: Workspace,
+    { base: commit, candidate, paths, source }: Candidate, expires?: number) {
     if ((await snapshot()).commit !== commit) return failure(409, 'revision_changed');
     // Compare the advertised old tip, then let a normal push enforce it on the remote.
     const hooks = (await git('rev-parse', '--path-format=absolute', '--git-path', 'hooks')).trimEnd();
@@ -227,32 +250,36 @@ fi
     return { status: 200, body: { commit: candidate, paths, source, ...(superseded ? { superseded } : {}) } };
   }
 
-  function serialize(run: () => Promise<Result>) {
-    const result = tail.then(run).catch(error =>
-      failure(503, error instanceof NoteReadError ? 'shared_state_unavailable' : 'edit_unavailable'));
-    tail = result.then(() => {});
+  function serialize<T>(run: () => Promise<T>) {
+    const result = tail.then(run);
+    tail = result.then(() => {}, () => {});
     return result;
   }
 
+  function unavailable(error: unknown) {
+    return failure(503, error instanceof NoteReadError ? 'shared_state_unavailable' : 'edit_unavailable');
+  }
+
   return {
-    pending,
+    inspect: () => serialize(inspect),
     edit(input: unknown, source: Source) {
       const edit = editSchema.safeParse(input);
       if (!edit.success) return Promise.resolve(failure(400, 'invalid_edit'));
-      return serialize(() => publish(edit.data, source));
+      return serialize(() => publish(edit.data, source)).catch(unavailable);
     },
-    decide(candidate: string, action: 'approve' | 'reject' | 'cancel', expires: number) {
+    decide(candidate: string, action: Action, expires: number) {
       return serialize(async () => {
-        const proposal = await pending();
-        if (!proposal || candidate !== proposal.candidate) return failure(409, 'proposal_changed');
+        const state = await inspect();
+        if (state.status !== 'pending' || candidate !== state.proposal.candidate) return failure(409, 'proposal_changed');
         if (Date.now() >= expires) return failure(409, 'approval_expired');
-        const { base, paths, source } = proposal;
+        const { proposal } = state;
+        if (action === 'approve' && proposal.base !== state.shared.commit) return failure(409, 'revision_changed');
         const result = action === 'approve'
-          ? await workspace(base, source, (git, work, env) => send(git, work, env, base, candidate, paths, source, expires))
+          ? await workspace(proposal.base, proposal.source, context => send(context, proposal, expires))
           : { status: 200, body: { action } };
         if (result.status === 200) await local('update-ref', '-d', pendingRef, candidate);
         return result;
-      });
+      }).catch(unavailable);
     },
   };
 }

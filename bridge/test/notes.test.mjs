@@ -209,6 +209,7 @@ fi
       return { status: response.status, body: await response.json() };
     },
     disconnectRemote: () => rename(remote, join(root, 'disconnected.git')),
+    reconnectRemote: () => rename(join(root, 'disconnected.git'), remote),
     excludedBlob() {
       const oid = git(work, 'rev-parse', `HEAD:${invisiblePath}`);
       return join(repo, 'objects', oid.slice(0, 2), oid.slice(2));
@@ -343,7 +344,7 @@ test('An unpublished proposal survives restart and blocks edits but not shared o
 
 // Exercise the full browser redirects and session checks. Only GitHub's two HTTPS responses are local.
 async function ownerLogin(t, baseUrl) {
-  const request = (path, cookie = '') => fetch(new URL(path, baseUrl), { headers: { cookie }, redirect: 'manual' });
+  const request = (path, cookie = '') => fetch(new URL(path, baseUrl), { headers: { cookie, connection: 'close' }, redirect: 'manual' });
   const cookies = response => response.headers.getSetCookie().map(value => value.split(';')[0]).join('; ');
   const realFetch = globalThis.fetch;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -380,7 +381,7 @@ async function ownerLogin(t, baseUrl) {
       return { html, ticket: /name="ticket" value="([^"]+)"/.exec(html)?.[1] };
     },
     decide(ticket, action, origin = baseUrl) {
-      return fetch(`${baseUrl}/owner/decision`, { method: 'POST', headers: { cookie, origin },
+      return fetch(`${baseUrl}/owner/decision`, { method: 'POST', headers: { cookie, origin, connection: 'close' },
         body: new URLSearchParams({ ticket, action }) });
     },
   };
@@ -434,15 +435,53 @@ test('Rejection, cancellation and expiration never authorize a later proposal or
   clock.mock.restore();
   assert.equal(remoteHead(), initialCommit);
   const fresh = (await open()).ticket;
-  const latest = await publish(unlinkedPath, 'unrelated change');
+  await publish(unlinkedPath, 'unrelated change');
   assert.equal((await decide(fresh, 'approve')).status, 409);
+  const latest = await publish(livePath, Buffer.from([0xff]));
   const stale = await open();
   assert.doesNotMatch(stale.html, /<button[^>]+value="approve"/);
+  assert.match(stale.html, /UTF-8/);
   assert.equal((await decide(stale.ticket, 'approve')).status, 403);
   assert.equal((await decide(stale.ticket, 'cancel')).status, 200);
   assert.equal((await decide(fresh, 'approve')).status, 409);
   assert.equal(remoteHead(), latest);
-  assert.equal((await edit(latest, [{ op: 'append', path: livePath, text: '続き' }])).status, 200);
+  assert.equal((await edit(latest, [{ op: 'append', path: relatedPath, text: '続き' }])).status, 200);
+});
+
+test('The owner can identify a merge destination even when only its source changes', async t => {
+  const source = 'Notes/A  B.md';
+  const target = 'Notes/A B.md';
+  const { edit, publish, baseUrl, get, restart } = await fixture(t, false, [source, target], undefined, true);
+  await publish(source, '同じ本文');
+  const commit = await publish(target, '同じ本文');
+  assert.equal((await edit(commit, [{ op: 'merge', from: source, path: target, text: '同じ本文' }])).body.error, 'approval_required');
+  await restart();
+  const { body } = await get('/api/proposal');
+  assert.deepEqual(body.paths, [source]);
+  assert.deepEqual(body.merges, [{ from: source, path: target }]);
+  const { open } = await ownerLogin(t, baseUrl);
+  const { html } = await open();
+  assert.ok(html.includes(source) && html.includes(target));
+});
+
+test('After a lost confirmation the owner sees publication, not a proposal that can be discarded', async t => {
+  const { edit, baseUrl, initialCommit, remoteHead, get, postReceive, reconnectRemote, restart } =
+    await fixture(t, false, [], undefined, true);
+  await postReceive('mv \"$PWD\" \"$(dirname \"$PWD\")/disconnected.git\"');
+  const { open, decide } = await ownerLogin(t, baseUrl);
+  assert.equal((await edit(initialCommit, [{ op: 'delete', path: livePath }])).body.error, 'approval_required');
+  const { candidate } = (await get('/api/proposal')).body;
+  const { ticket } = await open();
+  assert.equal((await decide(ticket, 'approve')).status, 503);
+  await reconnectRemote();
+  assert.equal(remoteHead(), candidate);
+  const result = await open();
+  assert.match(result.html, /送信済み/);
+  assert.equal(result.ticket, undefined);
+  assert.equal((await decide(ticket, 'cancel')).status, 409);
+  await restart();
+  assert.equal((await get('/api/proposal')).body.status, 'none');
+  assert.equal(remoteHead(), candidate);
 });
 
 function fullNote(commit, text) {

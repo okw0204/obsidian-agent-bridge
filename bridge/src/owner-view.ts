@@ -38,7 +38,8 @@ export function page(title: string, content: string): string {
   .comparison { display: grid; gap: .75rem; }
   .comparison > div { min-width: 0; }
   pre { margin: 0; padding: .75rem; background: #f1f4f5; white-space: pre-wrap; }
-  code { font: .9375rem/1.6 ui-monospace, monospace; }
+  code { font: .9375rem/1.6 ui-monospace, monospace; white-space: pre-wrap; }
+  dd code, main > code { font-size: .8125rem; }
   .warning { border-inline-start: .25rem solid; padding: .5rem .75rem; background: #f1f4f5; }
   form { display: grid; gap: .75rem; }
   button { min-height: 2.75rem; padding: .5rem .75rem; border: 1px solid #50616a; border-radius: .25rem;
@@ -72,20 +73,25 @@ export function review(data: {
   current: string;
   source: string;
   reasons: string[];
-  changes: { path: string; before: string | null; after: string | null; current?: string | null }[];
+  merges: { from: string; path: string }[];
+  changes: { path: string; before: string | null; after: string | null; current?: { text: string | null | undefined } }[];
 }, ticket: string): string {
   const stale = data.current !== data.base;
   return page('変更案の確認', `
 ${stale ? '<p class="warning">共有状態が基準版から変わったため、この変更案は承認できません。</p>' : ''}
-<dl>
-  <dt>変更元</dt><dd><bdi>${display(data.source)}</bdi></dd>
-  <dt>変更案の基準版</dt><dd><code dir="ltr">${display(data.base)}</code></dd>
-  <dt>共有状態の最新版</dt><dd><code dir="ltr">${display(data.current)}</code></dd>
-  <dt>変更案（未反映）</dt><dd><code dir="ltr">${display(data.candidate)}</code></dd>
-</dl>
+<p>${data.source === 'muse' ? 'Muse' : 'ChatGPT'} の変更案です。まだ共有先には反映していません。</p>
+<details>
+  <summary>基準版と変更案の commit</summary>
+  <dl>
+    <dt>変更案の基準版</dt><dd><code dir="ltr">${display(data.base)}</code></dd>
+    <dt>共有状態の最新版</dt><dd><code dir="ltr">${display(data.current)}</code></dd>
+    <dt>変更案（未反映）</dt><dd><code dir="ltr">${display(data.candidate)}</code></dd>
+  </dl>
+</details>
 <section aria-labelledby="reasons">
   <h2 id="reasons">事前承認が必要な理由</h2>
   <ul>${data.reasons.map(reason => `<li><bdi>${display(reason)}</bdi></li>`).join('')}</ul>
+  ${data.merges.map(({ from, path }) => `<p>統合元：<code><bdi>${display(from)}</bdi></code><br>統合先：<code><bdi>${display(path)}</bdi></code></p>`).join('')}
 </section>
 <section aria-labelledby="changes">
   <h2 id="changes">変更内容（${data.changes.length} 件）</h2>
@@ -96,7 +102,7 @@ ${stale ? '<p class="warning">共有状態が基準版から変わったため�
       <div><h3>変更前（基準版）</h3>${note(before)}</div>
       <div><h3>変更後（未反映）</h3>${note(after)}</div>
     </div>
-    ${current === undefined ? '' : `<h3>現在の共有状態</h3>${note(current)}`}
+    ${current === undefined ? '' : `<h3>現在の共有状態</h3>${current.text === undefined ? '<p>UTF-8 で表示できません。</p>' : note(current.text)}`}
   </details>`).join('\n')}
 </section>
 <section aria-labelledby="decision">

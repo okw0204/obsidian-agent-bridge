@@ -3,17 +3,16 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { z } from 'zod';
 import type { NoteSnapshot } from './git-notes.js';
-import type { ApprovalQueue } from './note-edits.js';
+import { ownerAction, type ApprovalQueue } from './note-edits.js';
 import { ownerRouter, type OwnerConfig } from './owner-login.js';
 import { page, review } from './owner-view.js';
 
-const decision = z.strictObject({ action: z.enum(['approve', 'reject', 'cancel']), ticket: z.string() });
+const decision = z.strictObject({ action: ownerAction, ticket: z.string() });
 
 async function contents(view: NoteSnapshot, oid: string | undefined) {
   if (!oid) return null;
   const bytes = await view.readBlob(oid, 0, await view.blobSize(oid));
-  if (!isUtf8(bytes)) throw new Error('変更内容を UTF-8 で表示できません');
-  return bytes.toString('utf8');
+  return isUtf8(bytes) ? bytes.toString('utf8') : undefined;
 }
 
 export function mountOwner(app: express.Express, config: OwnerConfig, edits: ApprovalQueue,
@@ -28,19 +27,24 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
   const key = randomBytes(32);
   const sign = (session: string, payload: string) => createHmac('sha256', key).update(session).update(payload).digest('base64url');
   router.get('/', async (_req, res) => {
-    const proposal = await edits.pending();
-    if (!proposal) return res.send(page('承認待ちの変更案はありません', ''));
+    const state = await edits.inspect();
+    if (state.status === 'none') return res.send(page('承認待ちの変更案はありません', ''));
+    if (state.status === 'published') return res.send(page('この変更案は送信済みです',
+      `<p>共有先の履歴で確認した commit</p><code>${state.candidate}</code>`));
+    const { proposal, shared } = state;
     const { base, candidate, paths } = proposal;
     const before = await snapshot(base);
     const after = await snapshot(candidate);
-    const shared = await snapshot();
     const originals = await before.entries(paths);
     const proposed = await after.entries(paths);
     const current = shared.commit === base ? originals : await shared.entries(paths);
     const changes = [];
     for (const path of paths) {
-      changes.push({ path, before: await contents(before, originals.get(path)), after: await contents(after, proposed.get(path)),
-        current: current.get(path) === originals.get(path) ? undefined : await contents(shared, current.get(path)) });
+      const original = await contents(before, originals.get(path));
+      const proposedText = await contents(after, proposed.get(path));
+      if (original === undefined || proposedText === undefined) throw new Error('変更内容を UTF-8 で表示できません');
+      changes.push({ path, before: original, after: proposedText,
+        current: current.get(path) === originals.get(path) ? undefined : { text: await contents(shared, current.get(path)) } });
     }
     // A Git commit binds the exact parent and tree, not just the displayed path list.
     const payload = `${candidate}.${Date.now() + 600_000}.${shared.commit === base ? 'send' : 'discard'}`;

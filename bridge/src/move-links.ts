@@ -49,7 +49,7 @@ function destination(raw: string): Destination | undefined {
 
 const withoutMd = (path: string) => path.replace(/\.md$/i, '');
 
-function ambiguous(link: Link, before: Snapshot, { path: from, to }: Move, changed: boolean) {
+function ambiguity(link: Link, before: Snapshot, attachments: ReadonlySet<string>, { path: from, to }: Move, changed: boolean) {
   const dest = destination(link.raw);
   if (!dest) return false;
   let name = link.raw.slice(dest.start, dest.end);
@@ -62,13 +62,13 @@ function ambiguous(link: Link, before: Snapshot, { path: from, to }: Move, chang
     return path === name || path.endsWith(`/${name}`);
   };
   if (!changed && !matches(from) && !matches(to)) return false;
-  let found = false;
-  for (const path of before.keys()) {
-    if (!matches(path)) continue;
-    if (found) return true;
-    found = true;
+  let count = 0;
+  for (const paths of [before.keys(), attachments.keys()]) {
+    for (const path of paths) {
+      if (matches(path) && ++count > 1) return 'before';
+    }
   }
-  return false;
+  return count === 1 && !matches(from) && matches(to) ? 'after' : false;
 }
 
 function encodePath(path: string) {
@@ -76,18 +76,20 @@ function encodePath(path: string) {
     char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)).join('/');
 }
 
-function preserve(link: Link, current: Link, before: Snapshot, path: string, sourceMoved: boolean, move: Move) {
+function preserve(link: Link, current: Link, before: Snapshot, path: string, move: Move, attachments: ReadonlySet<string>) {
   // Obsidian can choose one of several same-name matches even without an explicit path.
-  if (ambiguous(link, before, move, sourceMoved || current.raw !== link.raw || current.target !== link.target)) {
+  const conflict = ambiguity(link, before, attachments, move,
+    path === move.to || current.raw !== link.raw || current.target !== link.target);
+  if (conflict === 'before' || (conflict && !link.target)) {
     throw new UnclearLink(path, link.raw);
   }
   if (link.target === null) return link.raw;
   const target = link.target === move.path ? move.to : link.target;
   const same = current.target === target && current.fragment === link.fragment && (!link.valid || current.valid);
-  if (same && current.raw === link.raw) return current.raw;
+  if (same && !conflict && current.raw === link.raw) return current.raw;
   const original = destination(link.raw);
   if (!original) throw new UnclearLink(path, link.raw);
-  const updated = current.target === target ? destination(current.raw) : undefined;
+  const updated = !conflict && current.target === target ? destination(current.raw) : undefined;
   let replacement: string;
   if (original.start === original.end && target === path && link.fragment) {
     replacement = '';
@@ -115,7 +117,7 @@ function spanMatches(text: string, { start, end, raw }: Link, offset: number) {
 }
 
 // Pass the original snapshot again after writing the returned texts and rereading Obsidian.
-export function repair(before: Snapshot, after: Snapshot, move: Move): Map<string, string> {
+export function repair(before: Snapshot, after: Snapshot, move: Move, attachments: ReadonlySet<string>): Map<string, string> {
   const { path: from, to } = move;
   const changed = new Map<string, string>();
   if (before.size !== after.size || !before.has(from) || !after.has(to)
@@ -139,7 +141,7 @@ export function repair(before: Snapshot, after: Snapshot, move: Move): Map<strin
         || (!(sameText && oldEnd === newEnd) && !current.text.startsWith(note.text.slice(oldEnd, link.start), newEnd))) {
         throw new Error('Unexpected text outside matched links after Obsidian move');
       }
-      const raw = preserve(link, updated, before, path, source !== path, move);
+      const raw = preserve(link, updated, before, path, move, attachments);
       if (raw !== updated.raw) {
         (parts ??= []).push(current.text.slice(copyFrom, updated.start), raw);
         copyFrom = updated.end;

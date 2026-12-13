@@ -81,15 +81,20 @@ const snapshotCode = `async expected => {
     }
     const position = cache.frontmatterPosition;
     for (const [raw, group] of properties) {
-      const offsets = [];
+      let offsets = [];
       if (position && raw) {
         let index = text.indexOf(raw, position.start.offset);
-        while (index >= 0 && index + raw.length <= position.end.offset && offsets.length <= group.length) {
-          const line = text.slice(text.lastIndexOf(String.fromCharCode(10), index) + 1, index);
-          const unquoted = line.replace(/"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*'/g, '');
-          if (!/(?:^|\\s)#/.test(unquoted)) offsets.push(index);
+        while (index >= 0 && index + raw.length <= position.end.offset) {
+          offsets.push(index);
           index = text.indexOf(raw, index + raw.length);
         }
+      }
+      if (offsets.length > group.length) {
+        offsets = offsets.filter(index => {
+          const line = text.slice(text.lastIndexOf(String.fromCharCode(10), index) + 1, index);
+          const unquoted = line.replace(/"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*'/g, '');
+          return !/(?:^|\\s)#/.test(unquoted);
+        });
       }
       if (offsets.length !== group.length) {
         return JSON.stringify({ vault, ready: true, notes: [], unclear: { path: name, raw } });
@@ -248,7 +253,7 @@ export async function moveNotes(vault: string, notes: Map<string, string>, move:
     if (await statIfPresent(source)) throw unsafe();
     const final = new Map<string, string>();
     for (const [path, { text }] of after) final.set(path, text);
-    const corrections = repair(before, after, move);
+    const corrections = repair(before, after, move, staged);
     for (const [path, text] of corrections) {
       if (await readOwned(path) !== final.get(path)) throw unsafe();
       const handle = await ownedFile(path, true);
@@ -260,7 +265,7 @@ export async function moveNotes(vault: string, notes: Map<string, string>, move:
       }
       final.set(path, text);
     }
-    if (corrections.size && repair(before, await reread(paths, final), move).size) {
+    if (corrections.size && repair(before, await reread(paths, final), move, staged).size) {
       throw new Error('Obsidian のリンク修正を確認できません');
     }
     return final;

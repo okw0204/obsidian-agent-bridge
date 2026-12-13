@@ -87,7 +87,7 @@ function twoPagePdf() {
 }
 
 const museWriteToken = 'local-write-acceptance-token-not-a-secret';
-async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttachments, writable = false) {
+async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttachments, writable = false, moveVault) {
   const root = await mkdtemp(join(tmpdir(), 'muse-notes-'));
   let server;
   t.after(async () => {
@@ -150,7 +150,7 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
   const chatgpt = chatgptEnabled ? { origin: baseUrl, database: join(root, 'oauth.sqlite'),
     connectionKey: 'b'.repeat(64), redirectUri: `${baseUrl}/client-callback` } : undefined;
   const app = (excluded = []) => createApp({
-    moveVault: join(root, 'scratch'),
+    moveVault: moveVault ?? join(root, 'scratch'),
     owner: writable ? { origin: baseUrl, userId: '12345', clientId: 'local-client', clientSecret: 'a'.repeat(40) } : undefined,
     repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath, unlinkedPath, relatedPath, ...extraPaths]
       .filter(path => !excluded.includes(path)), museToken, chatgpt,
@@ -317,6 +317,28 @@ test('Moving preserves attachment and reference links and ignores a duplicate in
   assert.equal(remoteGit('show', `${branch}:${relatedPath}`), '[Read][id]\n\n[id]: ./New.md#Title');
   assert.equal(remoteGit('rev-parse', `${branch}:${imagePath}`), remoteGit('rev-parse', `${commit}:${imagePath}`));
 });
+
+test('A new same-name candidate pins the original target even if the CLI still picks it', async t => {
+  const to = 'Z/共有🚲.md';
+  const { enableMoves, publish, edit, remoteGit } = await fixture(t, false, [to], undefined, true);
+  await enableMoves();
+  const commit = await publish(unlinkedPath, '[[共有🚲]]');
+  const result = await edit(commit, [{ op: 'move', path: relatedPath, to }]);
+  assert.equal(result.status, 200);
+  assert.equal(remoteGit('show', `${branch}:${unlinkedPath}`), '[[../Notes/共有🚲]]');
+});
+
+test('Official Obsidian CLI preserves references through REST and Git',
+  { skip: !process.env.BRIDGE_TEST_MOVE_VAULT }, async t => {
+    const to = 'Archive/Renamed.md';
+    const { publish, edit, remoteGit } = await fixture(t, false, [to], [imagePath], true, process.env.BRIDGE_TEST_MOVE_VAULT);
+    await publish(livePath, '# Title\n本文 ^id\n![image](./pixel.png)');
+    const commit = await publish(relatedPath, '[[Notes/共有🚲#^id]]\n\n[Read][id]\n\n[id]: ../Notes/共有🚲.md#Title');
+    const result = await edit(commit, [{ op: 'move', path: livePath, to }]);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.match(remoteGit('show', `${branch}:${to}`), /Notes\/pixel\.png/);
+    assert.match(remoteGit('show', `${branch}:${relatedPath}`), /Renamed.*#\^id[\s\S]*Renamed.*#Title/);
+  });
 
 test('Unexpected changes on Obsidian reread never reach the shared branch', async t => {
   const { enableMoves, edit, remoteHead, initialCommit } = await fixture(t, false, [], undefined, true);

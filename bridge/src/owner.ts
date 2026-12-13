@@ -28,9 +28,19 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
   const sign = (session: string, payload: string) => createHmac('sha256', key).update(session).update(payload).digest('base64url');
   router.get('/', async (_req, res) => {
     const state = await edits.inspect();
-    if (state.status === 'none') return res.send(page('承認待ちの変更案はありません', ''));
-    if (state.status === 'published') return res.send(page('この変更案は送信済みです',
-      `<p>共有先の履歴で確認した commit</p><code>${state.candidate}</code>`));
+    const last = await edits.lastPublished();
+    const receipt = last ? `<p>直近の承認で送信済みの commit</p><code>${last}</code>` : '';
+    if (state.status === 'none' || state.status === 'published') {
+      return res.send(page('承認待ちの変更案はありません', receipt));
+    }
+    function ticket(candidate: string, scope: 'send' | 'discard') {
+      // A Git commit binds the exact parent and tree, not just the displayed path list.
+      const payload = `${candidate}.${Date.now() + 600_000}.${scope}`;
+      return `${payload}.${sign(res.locals.session, payload)}`;
+    }
+    if (state.status === 'restricted') {
+      return res.send(review(null, ticket(state.candidate, 'discard'), receipt));
+    }
     const { proposal, shared } = state;
     const { base, candidate, paths } = proposal;
     const before = await snapshot(base);
@@ -46,10 +56,8 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
       changes.push({ path, before: original, after: proposedText,
         current: current.get(path) === originals.get(path) ? undefined : { text: await contents(shared, current.get(path)) } });
     }
-    // A Git commit binds the exact parent and tree, not just the displayed path list.
-    const payload = `${candidate}.${Date.now() + 600_000}.${shared.commit === base ? 'send' : 'discard'}`;
-    const ticket = `${payload}.${sign(res.locals.session, payload)}`;
-    return res.send(review({ ...proposal, current: shared.commit, changes }, ticket));
+    return res.send(review({ ...proposal, current: shared.commit, changes },
+      ticket(candidate, shared.commit === base ? 'send' : 'discard'), receipt));
   });
 
   router.post('/decision', express.urlencoded({ extended: false, limit: '2kb' }), async (req, res) => {

@@ -75,9 +75,9 @@ export function review(data: {
   reasons: string[];
   merges: { from: string; path: string }[];
   changes: { path: string; before: string | null; after: string | null; current?: { text: string | null | undefined } }[];
-}, ticket: string): string {
-  const stale = data.current !== data.base;
-  return page('変更案の確認', `
+} | null, ticket: string, receipt: string): string {
+  const stale = !data || data.current !== data.base;
+  const details = !data ? '<p class="warning">許可リスト外のノートが含まれるため、この変更案は表示・承認できません。</p>' : `
 ${stale ? '<p class="warning">共有状態が基準版から変わったため、この変更案は承認できません。</p>' : ''}
 <p>${data.source === 'muse' ? 'Muse' : 'ChatGPT'} の変更案です。まだ共有先には反映していません。</p>
 <details>
@@ -104,7 +104,8 @@ ${stale ? '<p class="warning">共有状態が基準版から変わったため�
     </div>
     ${current === undefined ? '' : `<h3>現在の共有状態</h3>${current.text === undefined ? '<p>UTF-8 で表示できません。</p>' : note(current.text)}`}
   </details>`).join('\n')}
-</section>
+</section>`;
+  return page('変更案の確認', `${details}
 <section aria-labelledby="decision">
   <h2 id="decision">変更案の取り扱い</h2>
   ${stale ? '' : '<p>承認すると、変更案をすぐに共有先へ送信します。</p>'}
@@ -116,5 +117,5 @@ ${stale ? '<p class="warning">共有状態が基準版から変わったため�
     <button type="submit" name="action" value="reject">却下して破棄</button>
     <button type="submit" name="action" value="cancel">取り消して破棄</button>
   </form>
-</section>`);
+</section>${receipt}`);
 }

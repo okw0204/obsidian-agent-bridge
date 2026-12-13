@@ -149,9 +149,10 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
   const baseUrl = `http://127.0.0.1:${port}`;
   const chatgpt = chatgptEnabled ? { origin: baseUrl, database: join(root, 'oauth.sqlite'),
     connectionKey: 'b'.repeat(64), redirectUri: `${baseUrl}/client-callback` } : undefined;
-  const app = () => createApp({
+  const app = (excluded = []) => createApp({
     owner: writable ? { origin: baseUrl, userId: '12345', clientId: 'local-client', clientSecret: 'a'.repeat(40) } : undefined,
-    repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath, unlinkedPath, relatedPath, ...extraPaths], museToken, chatgpt,
+    repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath, unlinkedPath, relatedPath, ...extraPaths]
+      .filter(path => !excluded.includes(path)), museToken, chatgpt,
     allowedAttachments, museWriteToken: writable ? museWriteToken : undefined, chatgptWrite: writable,
   });
   server.on('request', app());
@@ -159,9 +160,9 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
   return {
     initialCommit,
     baseUrl, chatgpt,
-    async restart() {
+    async restart(excluded) {
       await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-      server = createServer(app());
+      server = createServer(app(excluded));
       const ready = once(server, 'listening');
       server.listen(port, '127.0.0.1');
       await ready;
@@ -475,13 +476,31 @@ test('After a lost confirmation the owner sees publication, not a proposal that 
   assert.equal((await decide(ticket, 'approve')).status, 503);
   await reconnectRemote();
   assert.equal(remoteHead(), candidate);
+  assert.equal((await get('/api/proposal', { candidate, path: livePath })).status, 409);
   const result = await open();
   assert.match(result.html, /送信済み/);
+  assert.ok(result.html.includes(candidate));
   assert.equal(result.ticket, undefined);
   assert.equal((await decide(ticket, 'cancel')).status, 409);
   await restart();
   assert.equal((await get('/api/proposal')).body.status, 'none');
   assert.equal(remoteHead(), candidate);
+});
+
+test('Narrowing permissions hides the proposal but still lets the owner discard it', async t => {
+  const { edit, get, baseUrl, initialCommit, restart, remoteHead } = await fixture(t, false, [], undefined, true);
+  const append = [{ op: 'append', path: relatedPath, text: '追加' }];
+  assert.equal((await edit(initialCommit, [{ op: 'delete', path: livePath }])).body.error, 'approval_required');
+  await restart([livePath]);
+  assert.equal((await edit(initialCommit, append)).body.error, 'approval_pending');
+  assert.deepEqual((await get('/api/proposal')).body, { status: 'restricted' });
+  const { open, decide } = await ownerLogin(t, baseUrl);
+  const { html, ticket } = await open();
+  assert.doesNotMatch(html, /共有ノート|共有🚲|<button[^>]+value=\"approve\"/);
+  assert.equal((await decide(ticket, 'approve')).status, 403);
+  assert.equal((await decide(ticket, 'cancel')).status, 200);
+  assert.equal(remoteHead(), initialCommit);
+  assert.equal((await edit(initialCommit, append)).status, 200);
 });
 
 function fullNote(commit, text) {

@@ -33,10 +33,11 @@ const metadata = z.object({
 interface Candidate { base: string; candidate: string; paths: string[]; source: Source }
 type Proposal = Candidate & Pick<z.infer<typeof metadata>, 'merges' | 'reasons'>;
 type QueueState = { status: 'pending'; proposal: Proposal; shared: NoteSnapshot }
-  | { status: 'published'; candidate: string } | { status: 'none' };
+  | { status: 'restricted'; candidate: string } | { status: 'published'; candidate: string } | { status: 'none' };
 type Action = z.infer<typeof ownerAction>;
 export interface ApprovalQueue {
   inspect(): Promise<QueueState>;
+  lastPublished(): Promise<string>;
   decide(candidate: string, action: Action, expires: number): Promise<Result>;
 }
 const failure = (status: number, error: string) => ({ status, body: { error } });
@@ -54,31 +55,45 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
   const shared = `refs/heads/${branch}`;
 
   const pendingRef = 'refs/bridge/pending';
+  const receiptRef = `refs/bridge/last-approved/${branch}`;
   const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1' };
   const local = async (...args: string[]) => (await exec('git', args, { cwd: repo, env: gitEnv, timeout: 15_000 })).stdout;
-  async function inspect(): Promise<QueueState> {
-    const candidate = await local('rev-parse', '--verify', '--quiet', pendingRef).catch(error => {
+  async function resolveRef(ref: string) {
+    return local('rev-parse', '--verify', '--quiet', ref).then(value => value.trim(), error => {
       if (error.code === 1 && !error.stderr) return '';
       throw error;
-    }).then(value => value.trim());
-    if (!candidate) return { status: 'none' };
-    // A push can succeed even if the subsequent fetch or local ref cleanup failed.
-    const shared = await snapshot();
-    const included = await local('merge-base', '--is-ancestor', candidate, shared.commit).then(() => true, error => {
+    });
+  }
+
+  async function inHistory(candidate: string, tip: string) {
+    return candidate === tip || local('merge-base', '--is-ancestor', candidate, tip).then(() => true, error => {
       if (error.code === 1) return false;
       throw error;
     });
-    if (included) {
-      await local('update-ref', '-d', pendingRef, candidate);
-      return { status: 'published', candidate };
-    }
+  }
+
+  async function finish(candidate: string, published: boolean) {
+    // Preserve the owner's receipt even when an AI read discovered the successful push.
+    if (published) await local('update-ref', receiptRef, candidate);
+    await local('update-ref', '-d', pendingRef, candidate);
+  }
+
+  async function inspect(): Promise<QueueState> {
+    const candidate = await resolveRef(pendingRef);
+    if (!candidate) return { status: 'none' };
     const [base, message] = (await local('show', '-s', '--format=%P%n%B', candidate)).split('\n');
     const info = metadata.parse(JSON.parse(message!));
     const paths = (await local('diff-tree', '-r', '--no-renames', '--name-only', '-z', base!, candidate)).split('\0');
     paths.pop();
-    if (info.branch !== branch || !paths.length || paths.some(path => !allowed.has(path))
-      || info.merges.some(op => !allowed.has(op.path) || !allowed.has(op.from))) {
-      throw new Error('変更案と現在の共有設定が一致しません');
+    if (info.branch !== branch || !paths.length) throw new Error('変更案と現在の共有設定が一致しません');
+    // A push can succeed even if the subsequent fetch or local ref cleanup failed.
+    const shared = await snapshot();
+    if (shared.commit !== base && await inHistory(candidate, shared.commit)) {
+      await finish(candidate, true);
+      return { status: 'published', candidate };
+    }
+    if (paths.some(path => !allowed.has(path)) || info.merges.some(op => !allowed.has(op.path) || !allowed.has(op.from))) {
+      return { status: 'restricted', candidate };
     }
     return { status: 'pending', shared, proposal: {
       base: base!, candidate, paths, source: info.source, reasons: info.reasons, merges: info.merges,
@@ -104,7 +119,8 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     if (operations.some(op => !allowed.has(op.path) || (op.op === 'merge' && !allowed.has(op.from)))) {
       return failure(404, 'not_found');
     }
-    if ((await inspect()).status === 'pending') return failure(409, 'approval_pending');
+    const state = await inspect();
+    if (state.status === 'pending' || state.status === 'restricted') return failure(409, 'approval_pending');
     const view = await snapshot();
     if (view.commit !== commit) return failure(409, 'revision_changed');
     return workspace(commit, source, async context => {
@@ -241,8 +257,7 @@ fi
     const confirmed = (await snapshot()).commit;
     let superseded = false;
     if (candidate !== confirmed) {
-      const included = await git('merge-base', '--is-ancestor', candidate, confirmed).then(() => true, () => false);
-      if (!included) return !sent && confirmed !== commit
+      if (!await inHistory(candidate, confirmed)) return !sent && confirmed !== commit
         ? failure(409, 'revision_changed') : failure(503, 'publication_unconfirmed');
       superseded = (await git('--literal-pathspecs', 'diff-tree', '-r', '--name-only', '-z',
         candidate, confirmed, '--', ...paths)).length !== 0;
@@ -262,6 +277,7 @@ fi
 
   return {
     inspect: () => serialize(inspect),
+    lastPublished: () => resolveRef(receiptRef),
     edit(input: unknown, source: Source) {
       const edit = editSchema.safeParse(input);
       if (!edit.success) return Promise.resolve(failure(400, 'invalid_edit'));
@@ -270,14 +286,19 @@ fi
     decide(candidate: string, action: Action, expires: number) {
       return serialize(async () => {
         const state = await inspect();
-        if (state.status !== 'pending' || candidate !== state.proposal.candidate) return failure(409, 'proposal_changed');
+        if (state.status !== 'pending' && state.status !== 'restricted') return failure(409, 'proposal_changed');
+        const expected = state.status === 'restricted' ? state.candidate : state.proposal.candidate;
+        if (candidate !== expected) return failure(409, 'proposal_changed');
         if (Date.now() >= expires) return failure(409, 'approval_expired');
+        if (action !== 'approve') {
+          await finish(candidate, false);
+          return { status: 200, body: { action } };
+        }
+        if (state.status === 'restricted') return failure(409, 'proposal_changed');
         const { proposal } = state;
-        if (action === 'approve' && proposal.base !== state.shared.commit) return failure(409, 'revision_changed');
-        const result = action === 'approve'
-          ? await workspace(proposal.base, proposal.source, context => send(context, proposal, expires))
-          : { status: 200, body: { action } };
-        if (result.status === 200) await local('update-ref', '-d', pendingRef, candidate);
+        if (proposal.base !== state.shared.commit) return failure(409, 'revision_changed');
+        const result = await workspace(proposal.base, proposal.source, context => send(context, proposal, expires));
+        if (result.status === 200) await finish(candidate, true);
         return result;
       }).catch(unavailable);
     },

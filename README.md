@@ -50,6 +50,8 @@ Muse は読み書き用キーで `POST /api/notes/edit` に JSON を送る。Cha
 1. Muse は `GET /api/proposal`、ChatGPT は引数なしの `read_proposal` で状態を確認する。承認待ちなら `status: pending` と基準の `base`、変更案の `candidate`、変更した `paths`、変更元の `source`、承認が必要な理由の `reasons`、統合元と統合先の組 `merges` が返る。待機中の案がなければ `none`、送信結果が不明だった案の反映を今回の照会で確認できた場合は `published` が返る。
 2. 同じ操作に `candidate` と `path` を指定して変更後の内容を読む。削除なら `deleted: true` が返る。大きなノートでは同じ `candidate` に `offset` と `limit` を付けて分割取得する。`proposal_changed` が返ったら一覧を取り直す。
 
+許可リストの変更で対象が許可外になった場合は `status: restricted` だけが返る。本人用ページでは内容を表示せず、却下・取消しだけを受け付ける。
+
 ## スマホで承認・却下・取消しをする
 
 本人用ページを使うには GitHub OAuth App を用意し、コールバック URL を公開オリジンの `/owner/callback` に設定する。リポジトリへの書き込み権限は不要。次の 4 項目を設定して起動する。未設定でも承認待ちの変更案は残るが、承認・破棄には設定と再起動が必要になる。
@@ -61,7 +63,7 @@ Muse は読み書き用キーで `POST /api/notes/edit` に JSON を送る。Cha
 | `BRIDGE_GITHUB_CLIENT_ID` | 本人用 OAuth App の Client ID |
 | `BRIDGE_GITHUB_CLIENT_SECRET` | 同じアプリの Client secret。AI 接続用のキーや Git の資格情報とは別に管理する |
 
-`/owner` から GitHub にログインし、ノート名を選んで変更前後を確認する。「承認して送信」を選ぶと、表示した変更案だけを送信し、共有先で確認した commit を表示する。却下・取消しはどちらも共有先を変えずに変更案を破棄する。
+`/owner` から GitHub にログインし、ノート名を選んで変更前後を確認する。「承認して送信」を選ぶと、表示した変更案だけを送信し、共有先で確認した commit を表示する。直近の承認で送信した commit はページを開き直しても確認できる。却下・取消しはどちらも共有先を変えずに変更案を破棄する。
 
 操作の有効期限は表示から 10 分間。期限切れの場合はページを開き直す。共有先が基準版から進んだ場合は送信できない。案を確認して取り消した後、最新版で編集し直す。ログインは 8 時間有効で、Bridge を再起動したときもログインし直す。承認待ちの案は専用の bare リポジトリに保存される。1 つのリポジトリで複数の Bridge を同時に動かさない。
 

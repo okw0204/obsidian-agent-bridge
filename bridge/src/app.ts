@@ -99,6 +99,7 @@ export function createApp(config: ReadConfig) {
   const readProposal = async ({ path, candidate, offset, limit }: Record<string, unknown>) => {
     const state = await edits.inspect().catch(() => undefined);
     if (!state) return { status: 503, body: { error: 'proposal_unavailable' } };
+    if (state.status === 'restricted') return { status: 200, body: { status: 'restricted' } };
     if (path === undefined && candidate === undefined) {
       return { status: 200, body: state.status === 'pending' ? { status: 'pending', ...state.proposal } : state };
     }

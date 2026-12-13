@@ -685,10 +685,13 @@ test('A rejected automatic push survives loss of the confirmation fetch', async 
   const { candidate } = (await get('/api/proposal')).body;
   assert.equal((await get('/api/proposal', { candidate, path: livePath })).body.text, initialText + 'AI');
   assert.equal(remoteHead(), initialCommit);
+  await receivePack('exec git receive-pack "$@"');
+  assert.equal((await edit(initialCommit, [{ op: 'append', path: livePath, text: 'AI' }], undefined, candidate)).status, 200);
+  assert.notEqual(remoteHead(), initialCommit);
 });
 
 test('Restoring a temporarily omitted path cannot bypass a PC conflict', async t => {
-  const { edit, get, initialCommit, publish, remoteHead } = await fixture(t, false, [], undefined, true);
+  const { edit, get, initialCommit, publish, remoteHead, baseUrl } = await fixture(t, false, [], undefined, true);
   const ops = [livePath, relatedPath].map(path => ({ op: 'append', path, text: 'AI' }));
   await edit(initialCommit, [ops[0], { op: 'delete', path: relatedPath }]);
   async function revise(commit, operations) {
@@ -697,6 +700,8 @@ test('Restoring a temporarily omitted path cannot bypass a PC conflict', async t
   }
   await revise(await publish(unlinkedPath, 'one'), [ops[0]]);
   await revise(await publish(relatedPath, 'PC'), [ops[0]]);
+  const { open } = await ownerLogin(t, baseUrl);
+  assert.match((await open()).html, /今回の変更対象外[^]*>PC</);
   const pc = await publish(unlinkedPath, 'two');
   await revise(pc, ops);
   assert.equal(remoteHead(), pc);

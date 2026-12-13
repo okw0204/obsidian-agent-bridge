@@ -153,7 +153,9 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     const state = await inspect();
     const previous = state.status === 'pending' ? state.proposal : undefined;
     if (state.status === 'restricted' || (previous && !resolve)) return failure(409, 'approval_pending');
-    if (resolve && (previous?.candidate !== resolve || previous.base === commit)) return failure(409, 'proposal_changed');
+    if (resolve && (previous?.candidate !== resolve || (previous.base === commit && previous.reasons.length > 0))) {
+      return failure(409, 'proposal_changed');
+    }
     const view = state.status === 'pending' ? state.shared : await snapshot();
     if (view.commit !== commit) return failure(409, 'revision_changed');
     return workspace(commit, source, async context => {
@@ -375,6 +377,7 @@ fi
         if (state.status === 'restricted') return failure(409, 'proposal_changed');
         const { proposal } = state;
         if (proposal.base !== state.shared.commit) return failure(409, 'revision_changed');
+        if (!proposal.reasons.length) return failure(409, 'proposal_changed');
         const result = await workspace(proposal.base, proposal.source, context => send(context, proposal, expires));
         if (result.status === 200) await finish(candidate, true);
         return result;

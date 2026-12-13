@@ -73,13 +73,14 @@ export function review(data: {
   current: string;
   source: string;
   reasons: string[];
-  draft: { path: string; text: string | null }[];
+  draft: { path: string; text: string | null; current?: { text: string | null | undefined } }[];
   merges: { from: string; path: string }[];
   changes: { path: string; before: string | null; after: string | null; current?: { text: string | null | undefined } }[];
 } | null, ticket: string, receipt: string): string {
-  const stale = !data || data.current !== data.base;
+  const stale = !data || data.current !== data.base || !data.reasons.length;
   const details = !data ? '<p class="warning">許可リスト外のノートが含まれるため、この変更案は表示・承認できません。</p>' : `
-${stale ? '<p class="warning">共有状態が変わったため、承認できません。AI に最新版をもとに案を作り直すよう依頼するか、取り消してください。</p>' : ''}
+${data.current !== data.base ? '<p class="warning">共有状態が変わったため、承認できません。AI に最新版をもとに案を作り直すよう依頼するか、取り消してください。</p>'
+  : !data.reasons.length ? '<p class="warning">通常編集の送信が完了していません。AI に再送を依頼するか、取り消してください。</p>' : ''}
 <p>${data.source === 'muse' ? 'Muse' : 'ChatGPT'} の変更案です。まだ共有先には反映していません。</p>
 <details>
   <summary>基準版と変更案の commit</summary>
@@ -90,12 +91,13 @@ ${stale ? '<p class="warning">共有状態が変わったため、承認でき�
   </dl>
 </details>
 <section aria-labelledby="reasons">
-  <h2 id="reasons">事前承認が必要な理由</h2>
+  <h2 id="reasons">${data.reasons.length ? '事前承認が必要な理由' : '未送信の通常編集'}</h2>
   <ul>${data.reasons.map(reason => `<li><bdi>${display(reason)}</bdi></li>`).join('')}</ul>
   ${data.merges.map(({ from, path }) => `<p>統合元：<code><bdi>${display(from)}</bdi></code><br>統合先：<code><bdi>${display(path)}</bdi></code></p>`).join('')}
 </section>
 ${data.draft.length ? `<details><summary>最初の AI 案（比較用・送信対象外）</summary>
-  ${data.draft.map(({ path, text }) => `<h3><bdi>${display(path)}</bdi></h3>${note(text)}`).join('')}
+  ${data.draft.map(({ path, text, current }) => `<h3><bdi>${display(path)}</bdi></h3>${note(text)}
+    ${current === undefined ? '' : `<h3>現在の共有状態（今回の変更対象外）</h3>${current.text === undefined ? '<p>UTF-8 で表示できません。</p>' : note(current.text)}`}`).join('')}
 </details>` : ''}
 <section aria-labelledby="changes">
   <h2 id="changes">変更内容（${data.changes.length} 件）</h2>

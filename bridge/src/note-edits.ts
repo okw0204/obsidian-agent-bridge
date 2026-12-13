@@ -53,7 +53,7 @@ type QueueState = { status: 'pending'; proposal: Proposal; shared: NoteSnapshot 
 type Action = z.infer<typeof ownerAction>;
 export interface ApprovalQueue {
   inspect(): Promise<QueueState>;
-  lastPublished(): Promise<string>;
+  lastApproved(): Promise<string>;
   decide(candidate: string, action: Action, expires: number): Promise<Result>;
 }
 const failure = (status: number, error: string) => ({ status, body: { error } });
@@ -119,13 +119,14 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
   }
 
   async function reconcileJournal() {
-    const raw = await readFile(requestFile, 'utf8').catch(error => {
+    const raw = await readFile(requestFile).catch(error => {
       if (error.code !== 'ENOENT') throw error;
     });
     if (raw === undefined) return;
+    if (!isUtf8(raw)) return 'damaged';
     let request: Request;
     try {
-      request = journal.parse(JSON.parse(raw));
+      request = journal.parse(JSON.parse(raw.toString()));
     } catch (error) {
       if (error instanceof SyntaxError || error instanceof z.ZodError) return 'damaged';
       throw error;
@@ -144,26 +145,17 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     const request = await reconcileJournal();
     if (request === 'damaged') return { status: 'blocked', reason: 'recovery_required' };
     if (request) {
-      if (!permitted(request.edit)) return { status: 'restricted', candidate: request.id, interrupted: true };
+      if (!permitted(request.edit) || (request.edit.resolve && !await visibleDraft(request.edit.resolve))) {
+        return { status: 'restricted', candidate: request.id, interrupted: true };
+      }
       return { status: 'interrupted', candidate: request.id, reason: 'preparation_interrupted',
         move: request.edit.operations[0]?.op === 'move' };
     }
     return inspectCandidate();
   }
 
-  async function inspectCandidate(): Promise<QueueState> {
-    const candidate = await resolveRef(pendingRef);
-    if (!candidate) return { status: 'none' };
+  async function visibleDraft(candidate: string) {
     const { base, info, paths } = await readDraft(candidate);
-    // A push can succeed even if the subsequent fetch or local ref cleanup failed.
-    const shared = await snapshot().catch(error => {
-      if (!(error instanceof NoteReadError)) throw error;
-    });
-    if (!shared) return { status: 'blocked', reason: 'shared_state_unavailable' };
-    if (shared.commit !== base && await inHistory(candidate, shared.commit)) {
-      await finish(candidate, info.reasons.length ? 'approved' : 'automatic');
-      return { status: 'published', candidate };
-    }
     const first = await resolveRef(originalRef(candidate));
     let original;
     if (first) {
@@ -172,8 +164,27 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     }
     if (paths.some(path => !allowed.has(path)) || original?.paths.some(path => !allowed.has(path))
       || info.merges.some(op => !allowed.has(op.path) || !allowed.has(op.from))) {
-      return { status: 'restricted', candidate };
+      return;
     }
+    return { base, info, paths, original };
+  }
+
+  async function inspectCandidate(): Promise<QueueState> {
+    const candidate = await resolveRef(pendingRef);
+    if (!candidate) return { status: 'none' };
+    const draft = await visibleDraft(candidate);
+    // A push can succeed even if the subsequent fetch or local ref cleanup failed.
+    const shared = await snapshot().catch(error => {
+      if (!(error instanceof NoteReadError)) throw error;
+    });
+    if (!shared) return { status: 'blocked', reason: 'shared_state_unavailable' };
+    if (await inHistory(candidate, shared.commit)) {
+      const info = draft?.info ?? (await readDraft(candidate)).info;
+      await finish(candidate, info.reasons.length ? 'approved' : 'automatic');
+      return { status: 'published', candidate };
+    }
+    if (!draft) return { status: 'restricted', candidate };
+    const { base, info, paths, original } = draft;
     return { status: 'pending', shared, proposal: {
       base, candidate, paths, source: info.source, reasons: info.reasons, merges: info.merges, original,
       conflicted: info.conflicted, reason: shared.commit !== base ? 'revision_changed'
@@ -373,7 +384,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       if (result.status === 200) await finish(candidate, 'automatic');
       return result;
     }).catch(async error => {
-      if (error instanceof UnclearLink) await rm(requestFile);
+      if (error instanceof UnclearLink && !resume) await rm(requestFile);
       throw error;
     });
     if (!prepared && result.status < 500) await rm(requestFile);
@@ -406,10 +417,14 @@ fi
     if (candidate !== confirmed) {
       if (!await inHistory(candidate, confirmed)) return !sent && confirmed !== commit
         ? failure(409, 'revision_changed') : failure(503, 'publication_unconfirmed');
-      superseded = (await git('--literal-pathspecs', 'diff-tree', '-r', '--name-only', '-z',
-        candidate, confirmed, '--', ...paths)).length !== 0;
+      superseded = await changedSince(candidate, confirmed, paths);
     }
     return { status: 200, body: { commit: candidate, paths, source, ...(superseded ? { superseded } : {}) } };
+  }
+
+  async function changedSince(candidate: string, confirmed: string, paths: string[]) {
+    return candidate !== confirmed && (await local('--literal-pathspecs', 'diff-tree', '-r', '--name-only', '-z',
+      candidate, confirmed, '--', ...paths)).length !== 0;
   }
 
   function serialize<T>(run: () => Promise<T>) {
@@ -429,9 +444,13 @@ fi
     const state = await inspect();
     if (Date.now() >= expires) return failure(409, 'approval_expired');
     if (state.status === 'blocked') return failure(503, state.reason);
-    if (state.status === 'none' && action === 'retry' && candidate === await resolveRef(publishedRef)
-      && await inHistory(candidate, (await snapshot()).commit)) {
-      return { status: 200, body: { status: 'published', commit: candidate } };
+    if (action === 'retry' && (state.status === 'none' || state.status === 'published')
+      && candidate === await resolveRef(publishedRef)) {
+      const tip = (await snapshot()).commit;
+      if (!await inHistory(candidate, tip)) return failure(409, 'revision_changed');
+      const { paths } = await readDraft(candidate);
+      const superseded = await changedSince(candidate, tip, paths);
+      return { status: 200, body: { status: 'published', commit: candidate, ...(superseded ? { superseded } : {}) } };
     }
     if ((state.status === 'interrupted' || (state.status === 'restricted' && state.interrupted))
       && state.candidate === candidate) {
@@ -443,9 +462,6 @@ fi
       if (action !== 'reject' && action !== 'cancel') return failure(409, 'proposal_changed');
       await rm(requestFile);
       return { status: 200, body: { action } };
-    }
-    if (state.status === 'published' && state.candidate === candidate && action === 'retry') {
-      return { status: 200, body: { status: 'published', commit: candidate } };
     }
     if (state.status !== 'pending' && state.status !== 'restricted') return failure(409, 'proposal_changed');
     const expected = state.status === 'restricted' ? state.candidate : state.proposal.candidate;
@@ -471,7 +487,7 @@ fi
       if (state.status === 'none') state.lastPublished = await resolveRef(publishedRef) || undefined;
       return state;
     }),
-    lastPublished: () => resolveRef(receiptRef),
+    lastApproved: () => resolveRef(receiptRef),
     edit(input: unknown, source: Source) {
       const retry = retrySchema.safeParse(input);
       if (retry.success) return serialize(() => decide(retry.data.retry, 'retry', Infinity)).catch(unavailable);

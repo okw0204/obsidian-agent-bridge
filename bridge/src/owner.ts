@@ -28,7 +28,7 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
   const sign = (session: string, payload: string) => createHmac('sha256', key).update(session).update(payload).digest('base64url');
   router.get('/', async (_req, res) => {
     const state = await edits.inspect();
-    const last = await edits.lastPublished();
+    const last = await edits.lastApproved();
     const receipt = last ? `<p>直近の承認で送信済みの commit</p><code>${last}</code>` : '';
     if (state.status === 'blocked') {
       return res.send(page('未完了の変更案があります', (state.reason === 'recovery_required'
@@ -100,6 +100,10 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
       || (action === 'approve' && scope !== 'send') || (action === 'retry' && scope !== 'retry')) return res.sendStatus(403);
     const { status, body } = await edits.decide(candidate!, action, Number(expires));
     if ('error' in body && body.error === 'approval_required') return res.redirect(303, '/owner');
+    if ('question' in body && typeof body.question === 'string') {
+      return res.status(409).send(page(body.question,
+        '<p>送信していません。中断した依頼を取り消してから、参照先を AI に伝えてください。</p>'));
+    }
     if (status === 409) return res.status(409).send(page('操作は無効です',
       '<p>期限が切れたか、変更案または共有状態が変わりました。ページを開き直して確認してください。</p>'));
     if (status !== 200) return res.status(status).send(page('結果を確認できません',

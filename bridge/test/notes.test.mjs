@@ -264,6 +264,12 @@ fi
       await writeFile(join(remote, 'hooks', 'post-receive'), `#!/bin/sh\n${script}\n`, { mode: 0o700 });
     },
     breakJournal: () => writeFile(join(repo, 'bridge-edit.json'), '{"edit":'),
+    async corruptText() {
+      const file = join(repo, 'bridge-edit.json');
+      const bytes = await readFile(file);
+      bytes[bytes.indexOf('中断')] = 0xff;
+      await writeFile(file, bytes);
+    },
     async interrupt(command) {
       const gitPath = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
       await writeFile(join(root, 'git'), `#!/bin/sh
@@ -749,6 +755,15 @@ test('An incomplete request record blocks edits and explains recovery', async t 
   assert.equal(remoteHead(), initialCommit);
 });
 
+test('Invalid UTF-8 in an interrupted append cannot become replacement text', async t => {
+  const { interrupt, get, corruptText, retry, initialCommit, remoteHead } = await fixture(t, false, [], undefined, true);
+  await interrupt('read-tree');
+  const { candidate } = (await get('/api/proposal')).body;
+  await corruptText();
+  assert.equal((await retry(candidate)).body.error, 'recovery_required');
+  assert.equal(remoteHead(), initialCommit);
+});
+
 test('A narrowed allowlist permits only discard of an interrupted request', async t => {
   const { interrupt, restart, get, baseUrl, remoteHead, initialCommit } = await fixture(t, false, [], undefined, true);
   await interrupt('read-tree');
@@ -766,12 +781,14 @@ test('After confirmation the last receipt survives restart and a later PC update
   const { edit, publish, initialCommit, remoteHead, restart, retry, get, baseUrl } = await fixture(t, false, [], undefined, true);
   await edit(initialCommit, [{ op: 'append', path: livePath, text: 'AI' }]);
   const candidate = remoteHead();
-  const next = await publish(relatedPath, 'PC', true);
+  const next = await publish(livePath, 'PC', true);
   await restart();
   assert.equal((await get('/api/proposal')).body.lastPublished, candidate);
   const { open } = await ownerLogin(t, baseUrl);
   assert.ok((await open()).html.includes(candidate));
-  assert.equal((await retry(candidate)).body.commit, candidate);
+  const receipt = (await retry(candidate)).body;
+  assert.equal(receipt.commit, candidate);
+  assert.equal(receipt.superseded, true);
   assert.equal(remoteHead(), next);
 });
 

@@ -101,7 +101,7 @@ export function gitNotes(cwd: string, branch: string) {
     return length;
   };
 
-  // Only the server's pending ref and its parent may override the shared revision.
+  // Only server-pinned proposals and their bases may override the shared revision.
   return async (pinned?: string): Promise<NoteSnapshot> => {
     const commit = pinned ?? await latest();
     const entries = async (paths: readonly string[]) => {

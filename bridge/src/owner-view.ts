@@ -73,6 +73,7 @@ export function review(data: {
   current: string;
   source: string;
   reasons: string[];
+  draft: { path: string; text: string | null }[];
   merges: { from: string; path: string }[];
   changes: { path: string; before: string | null; after: string | null; current?: { text: string | null | undefined } }[];
 } | null, ticket: string, receipt: string): string {
@@ -93,6 +94,9 @@ ${stale ? '<p class="warning">共有状態が変わったため、承認でき�
   <ul>${data.reasons.map(reason => `<li><bdi>${display(reason)}</bdi></li>`).join('')}</ul>
   ${data.merges.map(({ from, path }) => `<p>統合元：<code><bdi>${display(from)}</bdi></code><br>統合先：<code><bdi>${display(path)}</bdi></code></p>`).join('')}
 </section>
+${data.draft.length ? `<details><summary>最初の AI 案（比較用・送信対象外）</summary>
+  ${data.draft.map(({ path, text }) => `<h3><bdi>${display(path)}</bdi></h3>${note(text)}`).join('')}
+</details>` : ''}
 <section aria-labelledby="changes">
   <h2 id="changes">変更内容（${data.changes.length} 件）</h2>
   <p>ファイル名を選ぶと、基準版と変更案の内容を確認できます。制御文字など一部の見えない文字は、⟦U+202E⟧ のように表示します。</p>

@@ -56,7 +56,17 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
       changes.push({ path, before: original, after: proposedText,
         current: current.get(path) === originals.get(path) ? undefined : { text: await contents(shared, current.get(path)) } });
     }
-    return res.send(review({ ...proposal, current: shared.commit, changes },
+    const draft = [];
+    if (proposal.original) {
+      const first = await snapshot(proposal.original.candidate);
+      const entries = await first.entries(proposal.original.paths);
+      for (const path of proposal.original.paths) {
+        const text = await contents(first, entries.get(path));
+        if (text === undefined) throw new Error('元の変更案を UTF-8 で表示できません');
+        draft.push({ path, text });
+      }
+    }
+    return res.send(review({ ...proposal, current: shared.commit, changes, draft },
       ticket(candidate, shared.commit === base ? 'send' : 'discard'), receipt));
   });
 

@@ -99,8 +99,9 @@ export function createApp(config: ReadConfig) {
     if (path === undefined && candidate === undefined) {
       return { status: 200, body: state.status === 'pending' ? { status: 'pending', ...state.proposal } : state };
     }
-    if (state.status !== 'pending' || state.proposal.candidate !== candidate) return { status: 409, body: { error: 'proposal_changed' } };
-    const { proposal } = state;
+    if (state.status !== 'pending') return { status: 409, body: { error: 'proposal_changed' } };
+    const proposal = state.proposal.candidate === candidate ? state.proposal : state.proposal.original;
+    if (!proposal || proposal.candidate !== candidate) return { status: 409, body: { error: 'proposal_changed' } };
     if (!allowedNote(path) || !proposal.paths.includes(path)) return { status: 404, body: { error: 'not_found' } };
     const range = offset === undefined && limit === undefined ? {} : { offset, limit, commit: candidate };
     const result = await readNote({ path, ...range }, candidate);

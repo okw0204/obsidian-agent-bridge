@@ -660,6 +660,35 @@ exec git receive-pack .`);
   assert.equal((await edit(remoteHead(), ops)).status, 200);
 });
 
+test('Adding a PC-edited path to a new draft requires approval and keeps the first draft readable', async t => {
+  const { edit, publish, get, initialCommit, remoteHead, baseUrl, restart } = await fixture(t, false, [], undefined, true);
+  await edit(initialCommit, [{ op: 'delete', path: livePath }]);
+  const { candidate } = (await get('/api/proposal')).body;
+  const pc = await publish(relatedPath, 'PC');
+  const ops = [livePath, relatedPath].map(path => ({ op: 'append', path, text: 'AI' }));
+  assert.equal((await edit(pc, ops, undefined, candidate)).body.error, 'approval_required');
+  await restart();
+  assert.equal((await get('/api/proposal', { candidate, path: livePath })).body.deleted, true);
+  const { open, decide } = await ownerLogin(t, baseUrl);
+  const page = await open();
+  assert.match(page.html, /最初の AI 案[^]*ファイルなし/);
+  assert.equal((await decide(page.ticket, 'cancel')).status, 200);
+  assert.equal((await get('/api/proposal', { candidate, path: livePath })).status, 409);
+  assert.equal(remoteHead(), pc);
+});
+
+test('An automatic resubmission is recognized after losing the confirmation fetch', async t => {
+  const { edit, publish, get, initialCommit, remoteHead, postReceive, reconnectRemote } = await fixture(t, false, [], undefined, true);
+  await edit(initialCommit, [{ op: 'delete', path: livePath }]);
+  const { candidate } = (await get('/api/proposal')).body;
+  const pc = await publish(relatedPath, 'PC');
+  await postReceive('mv "$PWD" "$(dirname "$PWD")/disconnected.git"');
+  assert.equal((await edit(pc, [{ op: 'append', path: livePath, text: 'AI' }], undefined, candidate)).status, 503);
+  await reconnectRemote();
+  assert.notEqual(remoteHead(), pc);
+  assert.deepEqual((await get('/api/proposal')).body, { status: 'published', candidate: remoteHead() });
+});
+
 test('The owner can identify a merge destination even when only its source changes', async t => {
   const source = 'Notes/A  B.md';
   const target = 'Notes/A B.md';
@@ -674,6 +703,10 @@ test('The owner can identify a merge destination even when only its source chang
   const { open } = await ownerLogin(t, baseUrl);
   const { html } = await open();
   assert.ok(html.includes(source) && html.includes(target));
+  const latest = await publish(source);
+  assert.equal((await edit(latest, [{ op: 'append', path: target, text: '解消' }], undefined, body.candidate)).body.error,
+    'approval_required');
+  assert.equal((await get('/api/proposal', { candidate: body.candidate, path: source })).body.deleted, true);
 });
 
 test('After a lost confirmation the owner sees publication, not a proposal that can be discarded', async t => {

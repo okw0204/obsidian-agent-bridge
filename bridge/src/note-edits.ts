@@ -34,10 +34,13 @@ type Result = { status: number; body: object };
 export const ownerAction = z.enum(['approve', 'reject', 'cancel']);
 const metadata = z.object({
   source: z.enum(['muse', 'chatgpt']), reasons: z.array(z.string()), branch: z.string(),
+  conflicted: z.boolean().optional(),
   merges: z.array(z.object({ from: z.string(), path: z.string() })),
 });
 interface Candidate { base: string; candidate: string; paths: string[]; source: Source }
-type Proposal = Candidate & Pick<z.infer<typeof metadata>, 'merges' | 'reasons'>;
+type Proposal = Candidate & Pick<z.infer<typeof metadata>, 'merges' | 'reasons' | 'conflicted'> & {
+  original?: { candidate: string; paths: string[] };
+};
 type QueueState = { status: 'pending'; proposal: Proposal; shared: NoteSnapshot }
   | { status: 'restricted'; candidate: string } | { status: 'published'; candidate: string } | { status: 'none' };
 type Action = z.infer<typeof ownerAction>;
@@ -62,6 +65,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
   const shared = `refs/heads/${branch}`;
 
   const pendingRef = 'refs/bridge/pending';
+  const originalRef = (candidate: string) => `refs/bridge/original/${candidate}`;
   const receiptRef = `refs/bridge/last-approved/${branch}`;
   const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1' };
   const local = async (...args: string[]) => (await exec('git', args, { cwd: repo, env: gitEnv, timeout: 15_000 })).stdout;
@@ -83,6 +87,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     // Preserve the owner's receipt even when an AI read discovered the successful push.
     if (published) await local('update-ref', receiptRef, candidate);
     await local('update-ref', '-d', pendingRef, candidate);
+    await local('update-ref', '-d', originalRef(candidate));
   }
 
   async function inspect(): Promise<QueueState> {
@@ -96,14 +101,19 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     // A push can succeed even if the subsequent fetch or local ref cleanup failed.
     const shared = await snapshot();
     if (shared.commit !== base && await inHistory(candidate, shared.commit)) {
-      await finish(candidate, true);
+      await finish(candidate, info.reasons.length > 0);
       return { status: 'published', candidate };
     }
-    if (paths.some(path => !allowed.has(path)) || info.merges.some(op => !allowed.has(op.path) || !allowed.has(op.from))) {
+    const first = await resolveRef(originalRef(candidate));
+    const original = first ? { candidate: first, paths: (await local('diff-tree', '-r', '--no-renames',
+      '--name-only', '-z', `${first}^`, first)).split('\0').slice(0, -1) } : undefined;
+    if (paths.some(path => !allowed.has(path)) || original?.paths.some(path => !allowed.has(path))
+      || info.merges.some(op => !allowed.has(op.path) || !allowed.has(op.from))) {
       return { status: 'restricted', candidate };
     }
     return { status: 'pending', shared, proposal: {
-      base: base!, candidate, paths, source: info.source, reasons: info.reasons, merges: info.merges,
+      base: base!, candidate, paths, source: info.source, reasons: info.reasons, merges: info.merges, original,
+      conflicted: info.conflicted,
     } };
   }
 
@@ -163,11 +173,6 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       }
       const grouped = Map.groupBy(operations, op => op.path);
       const reasons = new Set<string>();
-      if (previous) {
-        const affected = [...previous.paths, ...previous.merges.map(op => op.path)];
-        if (previous.reasons.includes(conflict) || await git('--literal-pathspecs', 'diff-tree', '-r',
-          '--name-only', '-z', previous.base, commit, '--', ...affected)) reasons.add(conflict);
-      }
       const merges = [];
       for (const op of operations) {
         if (op.op !== 'merge') continue;
@@ -264,24 +269,27 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
         paths.push(path);
       }
       if (paths.length !== changed.size) return failure(409, 'unexpected_diff');
-      if (previous && !previous.paths.some(path => changed.has(path))) return failure(409, 'proposal_changed');
-      if (previous && previous.paths.some(path => !changed.has(path))) reasons.add('変更対象の一部を取り下げ');
+      if (previous) {
+        const affected = [...previous.paths, ...previous.merges.map(op => op.path)];
+        if (!affected.some(path => changed.has(path))) return failure(409, 'proposal_changed');
+        if (previous.conflicted || await git('--literal-pathspecs', 'diff-tree', '-r', '--name-only', '-z',
+          previous.base, commit, '--', ...affected, ...paths, ...merges.map(op => op.path))) reasons.add(conflict);
+        if ((previous.original ?? previous).paths.some(path => !changed.has(path))) reasons.add('変更対象の一部を取り下げ');
+      }
       // Git lists both paths of the same moved note.
       if (paths.length - (move ? 1 : 0) >= 10) reasons.add('10 ノート以上の変更');
       // The random batch ID makes even an identical resubmission a new approval target.
-      const message = JSON.stringify({ source, branch, reasons: [...reasons], merges, id: randomUUID() });
+      const message = JSON.stringify({ source, branch, reasons: [...reasons], merges, id: randomUUID(),
+        conflicted: reasons.has(conflict) || undefined });
       const candidate = (await git('-c', 'commit.gpgSign=false', 'commit-tree', tree, '-p', commit, '-m', message)).trim();
-      if (reasons.size) {
-        await git('update-ref', pendingRef, candidate, resolve ?? '');
-        return failure(409, 'approval_required');
-      }
+      // Keep the first draft reachable locally without publishing it as a merge parent.
+      if (previous) await git('update-ref', originalRef(candidate), previous.original?.candidate ?? previous.candidate);
+      if (previous || reasons.size) await git('update-ref', pendingRef, candidate, resolve ?? '');
+      if (previous?.original) await git('update-ref', '-d', originalRef(previous.candidate));
+      if (reasons.size) return failure(409, 'approval_required');
       const result = await send(context, { base: commit, candidate, paths, source });
-      if (result.status === 409) {
-        // The remote advanced after validation. Keep the exact bytes for comparison.
-        await git('update-ref', pendingRef, candidate, resolve ?? '');
-      } else if (result.status === 200 && resolve) {
-        await finish(resolve, false);
-      }
+      if (result.status === 409 && !previous) await git('update-ref', pendingRef, candidate, '');
+      if (result.status === 200 && previous) await finish(candidate, false);
       return result;
     });
   }

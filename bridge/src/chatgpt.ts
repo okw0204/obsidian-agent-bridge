@@ -23,7 +23,7 @@ const hash = (value: string) => createHash('sha256').update(value).digest();
 type NoteOperation = (input: Record<string, unknown>) => Promise<{ status: number; body: object }>;
 
 export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
-  notes: Record<'readNote' | 'listNotes' | 'searchNotes' | 'listLinks' | 'readAttachment', NoteOperation>,
+  notes: Record<'readNote' | 'listNotes' | 'searchNotes' | 'listLinks' | 'readAttachment' | 'readProposal', NoteOperation>,
   edit?: NoteOperation) {
   const scopes = edit ? [scope, writeScope] : [scope];
   const origin = new URL(config.origin);
@@ -153,10 +153,13 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
       }
       return { isError: true, content: [{ type: 'text', text: JSON.stringify(body) }] };
     });
+    register('read_proposal', '未公開の変更案を読む', '引数なしで承認待ちの一覧を取得。candidate と path を指定して変更後を読む。分割時は offset と limit を指定。共有状態は read_note で読む。',
+      z.strictObject({ path: z.string().optional(), candidate: z.string().optional(),
+        offset: z.number().int().nonnegative().optional(), limit: z.number().int().positive().optional() }), notes.readProposal);
     if (edit && token.scope.split(' ').includes(writeScope)) {
       server.registerTool('edit_notes', {
         title: 'ノートを編集する',
-        description: '読み取りで得た最新 commit を指定し、作成・追記・範囲置換をまとめて保存する。置換の start/end は操作時点での UTF-8 バイト位置（開始を含み終了を含まない）。',
+        description: '最新の共有 commit を指定し、作成・追記・範囲置換・削除・統合を依頼する。置換は UTF-8 バイト位置 [start,end)。merge は path を text 全文に置き換え、from を削除する。approval_required は未公開。read_proposal で確認できる。',
         inputSchema: editSchema,
       }, async input => {
         const { status, body } = await edit(input);

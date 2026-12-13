@@ -5,6 +5,8 @@ import { gitNotes, MAX_LINK_SOURCE_BYTES, MAX_READ_BYTES, NoteReadError, type By
 import { mountChatGPT, type ChatGPTConfig } from './chatgpt.js';
 import { relatedPaths } from './note-links.js';
 import { noteEdits } from './note-edits.js';
+import { mountOwner } from './owner.js';
+import type { OwnerConfig } from './owner-login.js';
 import { attachmentType, readAttachmentImage } from './attachments.js';
 
 export interface ReadConfig {
@@ -16,6 +18,7 @@ export interface ReadConfig {
   museWriteToken?: string;
   chatgpt?: ChatGPTConfig;
   chatgptWrite?: boolean;
+  owner?: OwnerConfig;
 }
 
 function safePath(value: unknown): value is string {
@@ -49,7 +52,7 @@ export function createApp(config: ReadConfig) {
   const key = tokenHash(config.museToken);
   const writeKey = config.museWriteToken === undefined ? undefined : tokenHash(config.museWriteToken);
   const snapshot = gitNotes(config.repo, config.branch);
-  const edit = noteEdits(config.repo, config.branch, allowed, snapshot);
+  const edits = noteEdits(config.repo, config.branch, allowed, snapshot);
   const app = express();
   app.disable('x-powered-by');
   app.disable('etag');
@@ -58,9 +61,9 @@ export function createApp(config: ReadConfig) {
     res.set('X-Content-Type-Options', 'nosniff');
     next();
   });
-  const withSnapshot = async (run: (view: NoteSnapshot) => Promise<{ status: number; body: object }>) => {
+  const withSnapshot = async (run: (view: NoteSnapshot) => Promise<{ status: number; body: object }>, pinned?: string) => {
     try {
-      return await run(await snapshot());
+      return await run(await snapshot(pinned));
     } catch (e) {
       if (!(e instanceof NoteReadError)) throw e;
       const errors = { 413: 'range_required', 404: 'not_found', 409: 'revision_changed', 416: 'range_not_satisfiable', 503: 'shared_state_unavailable' };
@@ -68,7 +71,7 @@ export function createApp(config: ReadConfig) {
       return { status: e.status, body: { error: errors[e.status], ...details } };
     }
   };
-  const readNote = async ({ path, offset, limit, commit }: Record<string, unknown>) => {
+  const readNote = async ({ path, offset, limit, commit }: Record<string, unknown>, pinned?: string) => {
     let range: ByteRange | undefined;
     if (offset !== undefined || limit !== undefined || commit !== undefined) {
       const start = typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0 ? offset : unsigned(offset);
@@ -91,7 +94,23 @@ export function createApp(config: ReadConfig) {
       }
       if (!isUtf8(bytes)) return { status: 422, body: { error: 'invalid_utf8' } };
       return { status: 200, body: { ...meta, text: bytes.toString('utf8') } };
-    });
+    }, pinned);
+  };
+  const readProposal = async ({ path, candidate, offset, limit }: Record<string, unknown>) => {
+    const state = await edits.inspect().catch(() => undefined);
+    if (!state) return { status: 503, body: { error: 'proposal_unavailable' } };
+    if (state.status === 'restricted') return { status: 200, body: { status: 'restricted' } };
+    if (path === undefined && candidate === undefined) {
+      return { status: 200, body: state.status === 'pending' ? { status: 'pending', ...state.proposal } : state };
+    }
+    if (state.status !== 'pending' || state.proposal.candidate !== candidate) return { status: 409, body: { error: 'proposal_changed' } };
+    const { proposal } = state;
+    if (!allowedNote(path) || !proposal.paths.includes(path)) return { status: 404, body: { error: 'not_found' } };
+    const range = offset === undefined && limit === undefined ? {} : { offset, limit, commit: candidate };
+    const result = await readNote({ path, ...range }, candidate);
+    if (result.status !== 200 && result.status !== 404) return result;
+    const content = result.status === 404 ? { deleted: true } : result.body;
+    return { status: 200, body: { status: 'pending', candidate, path, ...content } };
   };
   const discover = (query?: string) => withSnapshot(async ({ commit, entries, search }) => {
     const paths = [...(await entries(allowedPaths)).keys()].sort();
@@ -153,7 +172,7 @@ export function createApp(config: ReadConfig) {
   for (const [route, run] of [
     ['/api/note', readNote], ['/api/notes', listNotes],
     ['/api/notes/search', searchNotes], ['/api/note/links', listLinks],
-    ['/api/attachment', readAttachment],
+    ['/api/attachment', readAttachment], ['/api/proposal', readProposal],
   ] as const) {
     app.get(route, museAuth, async (req, res) => {
       const { status, body } = await run(req.query);
@@ -164,11 +183,17 @@ export function createApp(config: ReadConfig) {
     if (!res.locals.canWrite) { res.status(403).json({ error: 'write_forbidden' }); return; }
     next();
   }, express.json({ limit: '1mb' }), async (req, res) => {
-    const { status, body } = await edit(req.body, 'muse');
+    const { status, body } = await edits.edit(req.body, 'muse');
     res.status(status).json(body);
   });
-  if (config.chatgpt) mountChatGPT(app, config.chatgpt, { readNote, listNotes, searchNotes, listLinks, readAttachment },
-    config.chatgptWrite ? input => edit(input, 'chatgpt') : undefined);
+  if (config.owner) {
+    if ([config.museToken, config.museWriteToken, config.chatgpt?.connectionKey].includes(config.owner.clientSecret)) {
+      throw new Error('本人用ログインには別の秘密値が必要です');
+    }
+    mountOwner(app, config.owner, edits, snapshot);
+  }
+  if (config.chatgpt) mountChatGPT(app, config.chatgpt, { readNote, listNotes, searchNotes, listLinks, readAttachment, readProposal },
+    config.chatgptWrite ? input => edits.edit(input, 'chatgpt') : undefined);
   app.use((_req, res) => { res.status(404).json({ error: 'not_found' }); });
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     if (err && typeof err === 'object' && 'type' in err) {

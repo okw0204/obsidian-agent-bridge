@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
@@ -262,6 +262,41 @@ fi
     },
     async postReceive(script) {
       await writeFile(join(remote, 'hooks', 'post-receive'), `#!/bin/sh\n${script}\n`, { mode: 0o700 });
+    },
+    breakJournal: () => writeFile(join(repo, 'bridge-edit.json'), '{"edit":'),
+    async corruptText(byte) {
+      const file = join(repo, 'bridge-edit.json');
+      const bytes = await readFile(file);
+      bytes[bytes.indexOf('中断')] = byte;
+      await writeFile(file, bytes);
+    },
+    async interrupt(command) {
+      const gitPath = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+      await writeFile(join(root, 'git'), `#!/bin/sh
+if [ "$1" = "${command}" ] || [ "$3" = "${command}" ]; then kill -KILL "$PPID"; exit 1; fi
+exec "${gitPath}" "$@"
+`, { mode: 0o700 });
+      const child = spawn(process.execPath, ['--input-type=module', '-e', `
+        import { createApp } from ${JSON.stringify(new URL('../dist/app.js', import.meta.url).href)};
+        const app = createApp(${JSON.stringify({ repo, branch, allowedPaths: [livePath], museToken, museWriteToken })});
+        const server = app.listen(0, '127.0.0.1', () => process.send(server.address().port));
+      `], { env: { ...process.env, PATH: root + ':' + process.env.PATH }, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+      t.after(() => child.kill());
+      const exit = once(child, 'exit');
+      const [port] = await Promise.race([once(child, 'message'), exit]);
+      await assert.rejects(fetch(`http://127.0.0.1:${port}/api/notes/edit`, {
+        method: 'POST', headers: { authorization: `Bearer ${museWriteToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ commit: initialCommit, operations: [{ op: 'append', path: livePath, text: '中断' }] }),
+        signal: AbortSignal.timeout(5000),
+      }));
+      assert.deepEqual(await exit, [null, 'SIGKILL']);
+    },
+    async retry(retry, token = museWriteToken) {
+      const response = await fetch(`${baseUrl}/api/notes/edit`, {
+        method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ retry }),
+      });
+      return { status: response.status, body: await response.json() };
     },
     async edit(commit, operations, token = museWriteToken, resolve) {
       const response = await fetch(`${baseUrl}/api/notes/edit`, {
@@ -677,8 +712,131 @@ test('Adding a PC-edited path to a new draft requires approval and keeps the fir
   assert.equal(remoteHead(), pc);
 });
 
+for (const command of ['read-tree', 'hash-object', 'write-tree', 'push']) {
+  test(`An interrupted edit at ${command} waits for explicit retry`, { timeout: 15000 }, async t => {
+    const { interrupt, restart, edit, get, getNote, initialCommit, remoteHead, baseUrl, retry } =
+      await fixture(t, false, [], undefined, true);
+    await interrupt(command);
+    await restart();
+    const { candidate, reason } = (await get('/api/proposal')).body;
+    assert.equal(reason, command === 'push' ? 'publication_unconfirmed' : 'preparation_interrupted');
+    assert.equal((await edit(initialCommit, [{ op: 'delete', path: livePath }])).body.error, reason);
+    const { open, decide } = await ownerLogin(t, baseUrl);
+    const page = await open();
+    assert.match(page.html, /再送/);
+    assert.equal((await decide(page.ticket, 'approve')).status, 403);
+    assert.equal(remoteHead(), initialCommit);
+    if (command === 'hash-object') assert.equal((await retry(candidate)).status, 200);
+    else assert.equal((await decide(page.ticket, 'retry')).status, 200);
+    assert.equal((await getNote(livePath)).body.text, initialText + '中断');
+    assert.equal((await retry(candidate)).status, command === 'push' ? 200 : 409);
+  });
+}
+
+test('Recovery keeps the draft separate when the PC has advanced', async t => {
+  const { interrupt, publish, get, retry, remoteHead } = await fixture(t, false, [], undefined, true);
+  await interrupt('write-tree');
+  const pc = await publish(livePath, 'PC');
+  const request = (await get('/api/proposal')).body;
+  assert.equal((await retry(request.candidate)).body.error, 'revision_changed');
+  const { candidate, reason } = (await get('/api/proposal')).body;
+  assert.equal(reason, 'revision_changed');
+  assert.equal((await get('/api/proposal', { candidate, path: livePath })).body.text, initialText + '中断');
+  assert.equal(remoteHead(), pc);
+});
+
+test('An incomplete request record blocks edits and explains recovery', async t => {
+  const { breakJournal, edit, initialCommit, get, baseUrl, remoteHead } = await fixture(t, false, [], undefined, true);
+  await breakJournal();
+  assert.equal((await get('/api/proposal')).body.reason, 'recovery_required');
+  assert.equal((await edit(initialCommit, [{ op: 'delete', path: livePath }])).body.error, 'recovery_required');
+  const { open } = await ownerLogin(t, baseUrl);
+  assert.match((await open()).html, /復旧/);
+  assert.equal(remoteHead(), initialCommit);
+});
+
+for (const byte of [0xff, 0xe5]) {
+  test(`A corrupted append cannot be sent even when its bytes still decode (${byte})`, async t => {
+    const { interrupt, get, corruptText, retry, initialCommit, remoteHead } = await fixture(t, false, [], undefined, true);
+    await interrupt('read-tree');
+    const { candidate } = (await get('/api/proposal')).body;
+    await corruptText(byte);
+    assert.equal((await retry(candidate)).body.error, 'recovery_required');
+    assert.equal(remoteHead(), initialCommit);
+  });
+}
+
+test('Retry reports a later update to a merge destination even when only the source was removed', async t => {
+  const { edit, publish, initialCommit, remoteHead, retry, baseUrl } = await fixture(t, false, [], undefined, true);
+  await edit(initialCommit, [{ op: 'merge', path: livePath, from: relatedPath, text: initialText }]);
+  const { open, decide } = await ownerLogin(t, baseUrl);
+  assert.equal((await decide((await open()).ticket, 'approve')).status, 200);
+  const candidate = remoteHead();
+  const next = await publish(livePath, 'PC', true);
+  assert.equal((await retry(candidate)).body.superseded, true);
+  assert.equal(remoteHead(), next);
+});
+
+test('A narrowed allowlist permits only discard of an interrupted request', async t => {
+  const { interrupt, restart, get, baseUrl, remoteHead, initialCommit } = await fixture(t, false, [], undefined, true);
+  await interrupt('read-tree');
+  await restart([livePath]);
+  assert.deepEqual((await get('/api/proposal')).body, { status: 'restricted' });
+  const { open, decide } = await ownerLogin(t, baseUrl);
+  const page = await open();
+  assert.doesNotMatch(page.html, /再送/);
+  assert.equal((await decide(page.ticket, 'cancel')).status, 200);
+  assert.equal((await get('/api/proposal')).body.status, 'none');
+  assert.equal(remoteHead(), initialCommit);
+});
+
+test('After confirmation the last receipt survives restart and a later PC update', async t => {
+  const { edit, publish, initialCommit, remoteHead, restart, retry, get, baseUrl } = await fixture(t, false, [], undefined, true);
+  await edit(initialCommit, [{ op: 'append', path: livePath, text: 'AI' }]);
+  const candidate = remoteHead();
+  const next = await publish(livePath, 'PC', true);
+  await restart();
+  assert.equal((await get('/api/proposal')).body.lastPublished, candidate);
+  const { open } = await ownerLogin(t, baseUrl);
+  assert.ok((await open()).html.includes(candidate));
+  const receipt = (await retry(candidate)).body;
+  assert.equal(receipt.commit, candidate);
+  assert.equal(receipt.superseded, true);
+  assert.equal(remoteHead(), next);
+});
+
+test('A rejected approved push requires fresh owner action and reports the failed attempt', async t => {
+  const { edit, initialCommit, receivePack, restart, get, baseUrl, retry } = await fixture(t, false, [], undefined, true);
+  await receivePack('exit 1');
+  await edit(initialCommit, [{ op: 'delete', path: livePath }]);
+  const first = await ownerLogin(t, baseUrl);
+  assert.equal((await first.decide((await first.open()).ticket, 'approve')).status, 503);
+  await restart();
+  const proposal = (await get('/api/proposal')).body;
+  assert.equal(proposal.reason, 'publication_unconfirmed');
+  assert.equal((await retry(proposal.candidate)).body.error, 'approval_required');
+  t.mock.restoreAll();
+  const second = await ownerLogin(t, baseUrl);
+  assert.match((await second.open()).html, /再承認/);
+});
+
+test('A lost response followed by another commit never replays the append', async t => {
+  const { edit, publish, initialCommit, remoteHead, postReceive, reconnectRemote, restart, retry, getNote } =
+    await fixture(t, false, [], undefined, true);
+  await postReceive('mv "$PWD" "$(dirname "$PWD")/disconnected.git"');
+  assert.equal((await edit(initialCommit, [{ op: 'append', path: livePath, text: 'AI' }])).status, 503);
+  await reconnectRemote();
+  const candidate = remoteHead();
+  await postReceive('exit 0');
+  const next = await publish(relatedPath, 'PC', true);
+  await restart();
+  assert.deepEqual((await retry(candidate)).body, { status: 'published', commit: candidate });
+  assert.equal(remoteHead(), next);
+  assert.equal((await getNote(livePath)).body.text, initialText + 'AI');
+});
+
 test('A rejected automatic push survives loss of the confirmation fetch', async t => {
-  const { edit, get, initialCommit, receivePack, reconnectRemote, remoteHead } = await fixture(t, false, [], undefined, true);
+  const { edit, get, initialCommit, receivePack, reconnectRemote, remoteHead, restart, retry } = await fixture(t, false, [], undefined, true);
   await receivePack('mv "$1" "$(dirname "$1")/disconnected.git"; exit 1');
   assert.equal((await edit(initialCommit, [{ op: 'append', path: livePath, text: 'AI' }])).status, 503);
   await reconnectRemote();
@@ -686,8 +844,13 @@ test('A rejected automatic push survives loss of the confirmation fetch', async 
   assert.equal((await get('/api/proposal', { candidate, path: livePath })).body.text, initialText + 'AI');
   assert.equal(remoteHead(), initialCommit);
   await receivePack('exec git receive-pack "$@"');
-  assert.equal((await edit(initialCommit, [{ op: 'append', path: livePath, text: 'AI' }], undefined, candidate)).status, 200);
-  assert.notEqual(remoteHead(), initialCommit);
+  await restart();
+  assert.equal((await get('/api/proposal')).body.reason, 'publication_unconfirmed');
+  assert.equal((await retry(candidate, museToken)).status, 403);
+  assert.equal((await edit(initialCommit, [{ op: 'append', path: livePath, text: '別案' }], undefined, candidate)).status, 409);
+  assert.equal(remoteHead(), initialCommit);
+  assert.equal((await retry(candidate)).body.commit, candidate);
+  assert.equal(remoteHead(), candidate);
 });
 
 test('Restoring a temporarily omitted path cannot bypass a PC conflict', async t => {
@@ -1117,7 +1280,7 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
   assert.deepEqual(await result(tokens.access_token, symlinkPath), { error: 'not_found' });
   assert.equal((await getNote(livePath, { token: tokens.access_token })).status, 401);
   const tools = await (await mcp(tokens.access_token, 'tools/list')).json();
-  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['read_note', 'list_notes', 'search_notes', 'list_note_links', 'read_attachment', 'read_proposal', ...(write ? ['edit_notes'] : [])]);
+  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['read_note', 'list_notes', 'search_notes', 'list_note_links', 'read_attachment', 'read_proposal', ...(write ? ['edit_notes', 'retry_proposal'] : [])]);
   for (const args of [{ path: imagePath }, { path: pdfPath, page: 2 }]) {
     const response = await mcp(tokens.access_token, 'tools/call', { name: 'read_attachment', arguments: args });
     const { result } = await response.json();
@@ -1198,6 +1361,7 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
     assert.equal((await tool(next.access_token, 'edit_notes', deletion)).body.error, 'approval_required');
     const pending = (await tool(next.access_token, 'read_proposal', {})).body;
     assert.equal(pending.source, 'chatgpt');
+    assert.equal((await tool(next.access_token, 'retry_proposal', { retry: pending.candidate })).body.error, 'approval_required');
     assert.equal((await tool(next.access_token, 'read_proposal', { candidate: pending.candidate, path: livePath })).body.deleted, true);
     assert.deepEqual(await result(next.access_token, livePath), { ...note, commit: deletion.commit });
     assert.equal(remoteHead(), deletion.commit);

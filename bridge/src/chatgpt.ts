@@ -6,7 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import { oauthStore } from './oauth-store.js';
-import { editSchema } from './note-edits.js';
+import { editSchema, retrySchema } from './note-edits.js';
 
 export interface ChatGPTConfig {
   origin: string;
@@ -157,14 +157,20 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
       z.strictObject({ path: z.string().optional(), candidate: z.string().optional(),
         offset: z.number().int().nonnegative().optional(), limit: z.number().int().positive().optional() }), notes.readProposal);
     if (edit && token.scope.split(' ').includes(writeScope)) {
+      const write = async (input: Record<string, unknown>) => {
+        const { status, body } = await edit(input);
+        return { isError: status !== 200, content: [{ type: 'text' as const, text: JSON.stringify(body) }] };
+      };
       server.registerTool('edit_notes', {
         title: 'ノートを編集する',
         description: '最新の共有 commit を指定する。置換は UTF-8 バイト位置 [start,end)。merge は path を text 全文に置き換え、from を削除する。move は単独で path から to へ移動・改名し、関連リンクも更新する。link_confirmation_required なら question を本人に尋ねる。approval_required は未公開。revision_changed なら read_proposal で未公開案を確認。base が古ければ read_note と比較し、resolve に candidate を指定して最新版に対するバッチ全体を作り直す。競合の解消には本人承認が必要。',
         inputSchema: editSchema,
-      }, async input => {
-        const { status, body } = await edit(input);
-        return { isError: status !== 200, content: [{ type: 'text', text: JSON.stringify(body) }] };
-      });
+      }, write);
+      server.registerTool('retry_proposal', {
+        title: '未完了の変更案を再送する',
+        description: '本人が再送を指示したときだけ、read_proposal の candidate を retry に指定する。承認が必要な案は本人用ページで確認する。',
+        inputSchema: retrySchema,
+      }, write);
     }
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => { void server.close().catch(() => {}); });

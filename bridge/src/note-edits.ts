@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { NoteReadError, type NoteSnapshot } from './git-notes.js';
+import { moveNotes } from './obsidian-move.js';
+import { UnclearLink } from './move-links.js';
 
 const exec = promisify(execFile);
 const fields = { path: z.string(), text: z.string().refine(text => text.isWellFormed() && !text.includes('\0')) };
@@ -18,6 +20,7 @@ export const editSchema = z.strictObject({
     z.strictObject({ op: z.literal('append'), ...fields }),
     z.strictObject({ op: z.literal('replace'), ...fields, start: offset, end: offset }),
     z.strictObject({ op: z.literal('delete'), path: z.string() }),
+    z.strictObject({ op: z.literal('move'), path: z.string(), to: z.string() }),
     z.strictObject({ op: z.literal('merge'), ...fields, from: z.string() }),
   ])).min(1).max(100),
 });
@@ -50,7 +53,8 @@ function hasBody(bytes: Buffer) {
   return (closing ? afterOpening.slice(closing.index + closing[0].length) : text).trim().length > 0;
 }
 
-export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<string>, snapshot: () => Promise<NoteSnapshot>) {
+export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<string>, snapshot: () => Promise<NoteSnapshot>,
+  moveVault?: string) {
   let tail = Promise.resolve();
   const shared = `refs/heads/${branch}`;
 
@@ -116,7 +120,9 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
   }
 
   async function publish({ commit, operations }: Edit, source: Source) {
-    if (operations.some(op => !allowed.has(op.path) || (op.op === 'merge' && !allowed.has(op.from)))) {
+    const move = operations.find(op => op.op === 'move');
+    if (move && (operations.length !== 1 || move.path === move.to)) return failure(400, 'invalid_edit');
+    if ((move && !allowed.has(move.to)) || operations.some(op => !allowed.has(op.path) || (op.op === 'merge' && !allowed.has(op.from)))) {
       return failure(404, 'not_found');
     }
     const state = await inspect();
@@ -125,6 +131,28 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     if (view.commit !== commit) return failure(409, 'revision_changed');
     return workspace(commit, source, async context => {
       const { git, work } = context;
+      let movedMode: string | undefined;
+      if (move) {
+        if (!moveVault) return failure(503, 'move_unavailable');
+        const entries = await view.entries([...allowed]);
+        if (!entries.has(move.path)) return failure(404, 'not_found');
+        if (await git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', commit, '--', move.to)) {
+          return failure(409, 'note_exists');
+        }
+        const notes = new Map<string, string>();
+        for (const [path, oid] of entries) {
+          const bytes = await view.readBlob(oid, 0, await view.blobSize(oid));
+          if (!isUtf8(bytes)) return failure(422, 'invalid_utf8');
+          notes.set(path, bytes.toString());
+        }
+        const result = await moveNotes(moveVault, notes, move.path, move.to);
+        operations = [{ op: 'delete', path: move.path }, { op: 'create', path: move.to, text: result.get(move.to)! }];
+        for (const [path, original] of notes) {
+          if (path === move.path) continue;
+          const text = result.get(path)!;
+          if (original !== text) operations.push({ op: 'replace', path, start: 0, end: Buffer.byteLength(original), text });
+        }
+      }
       const grouped = Map.groupBy(operations, op => op.path);
       const reasons = new Set<string>();
       const merges = [];
@@ -155,13 +183,14 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
           if (!original) return failure(404, 'not_found');
           await git(`--work-tree=${work}`, 'update-index', '--force-remove', '--', path);
           changed.set(path, 'D');
-          reasons.add('ノートの削除');
+          if (move) movedMode = match![1];
+          else reasons.add('ノートの削除');
           continue;
         }
         let pieces = original === undefined ? undefined : [original];
         let size = original?.length ?? 0;
         for (const edit of edits) {
-          if (edit.op === 'delete') return failure(400, 'invalid_edit');
+          if (edit.op === 'delete' || edit.op === 'move') return failure(400, 'invalid_edit');
           const text = Buffer.from(edit.text);
           if (edit.op === 'create') {
             if (pieces) return failure(409, 'note_exists');
@@ -207,7 +236,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
         await writeFile(file, bytes, { flag: 'wx', mode: 0o600 });
         const oid = (await git('hash-object', '-w', '--no-filters', '--', file)).trim();
         await rm(file);
-        await git('update-index', '--add', '--cacheinfo', `100${match?.[1] ?? '644'},${oid},${path}`);
+        await git('update-index', '--add', '--cacheinfo', `100${match?.[1] ?? movedMode ?? '644'},${oid},${path}`);
         changed.set(path, original ? 'M' : 'A');
       }
       if (changed.size === 0) return failure(409, 'no_changes');
@@ -220,7 +249,8 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
         paths.push(path);
       }
       if (paths.length !== changed.size) return failure(409, 'unexpected_diff');
-      if (paths.length >= 10) reasons.add('10 ノート以上の変更');
+      // Git lists both paths of the same moved note.
+      if (paths.length - (move ? 1 : 0) >= 10) reasons.add('10 ノート以上の変更');
       // The random batch ID makes even an identical resubmission a new approval target.
       const message = reasons.size ? JSON.stringify({ source, branch, reasons: [...reasons], merges, id: randomUUID() })
         : `Publish note edit (${source})`;
@@ -272,6 +302,9 @@ fi
   }
 
   function unavailable(error: unknown) {
+    if (error instanceof UnclearLink) return { status: 409, body: {
+      error: 'link_confirmation_required', question: `${error.path} の ${error.raw} はどこを参照しますか？`,
+    } };
     return failure(503, error instanceof NoteReadError ? 'shared_state_unavailable' : 'edit_unavailable');
   }
 

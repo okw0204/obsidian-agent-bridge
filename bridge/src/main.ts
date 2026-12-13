@@ -38,6 +38,7 @@ try {
     owner = { origin: ownerOrigin, clientId, clientSecret, userId };
   }
   const app = createApp({ repo, branch, allowedPaths: JSON.parse(notes), owner,
+    moveVault: process.env.BRIDGE_MOVE_VAULT,
     allowedAttachments: JSON.parse(attachments), museToken, museWriteToken, chatgpt, chatgptWrite: chatgptWrite === '1' });
   app.listen(port, '127.0.0.1', (error?: Error) => {
     if (error) { process.stderr.write('HTTP サーバーを開始できませんでした。\n'); process.exitCode = 1; }

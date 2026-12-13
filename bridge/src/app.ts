@@ -13,6 +13,7 @@ export interface ReadConfig {
   repo: string;
   branch: string;
   allowedPaths: readonly string[];
+  moveVault?: string;
   allowedAttachments?: readonly string[];
   museToken: string;
   museWriteToken?: string;
@@ -52,7 +53,7 @@ export function createApp(config: ReadConfig) {
   const key = tokenHash(config.museToken);
   const writeKey = config.museWriteToken === undefined ? undefined : tokenHash(config.museWriteToken);
   const snapshot = gitNotes(config.repo, config.branch);
-  const edits = noteEdits(config.repo, config.branch, allowed, snapshot);
+  const edits = noteEdits(config.repo, config.branch, allowed, snapshot, config.moveVault);
   const app = express();
   app.disable('x-powered-by');
   app.disable('etag');

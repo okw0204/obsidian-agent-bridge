@@ -159,7 +159,7 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
     if (edit && token.scope.split(' ').includes(writeScope)) {
       server.registerTool('edit_notes', {
         title: 'ノートを編集する',
-        description: '最新の共有 commit を指定し、作成・追記・範囲置換・削除・統合を依頼する。置換は UTF-8 バイト位置 [start,end)。merge は path を text 全文に置き換え、from を削除する。approval_required は未公開。read_proposal で確認できる。',
+        description: '最新の共有 commit を指定する。置換は UTF-8 バイト位置 [start,end)。merge は path を text 全文に置き換え、from を削除する。move は単独で path から to へ移動・改名し、関連リンクも更新する。link_confirmation_required なら question を本人に尋ねる。approval_required は未公開。read_proposal で確認できる。',
         inputSchema: editSchema,
       }, async input => {
         const { status, body } = await edit(input);

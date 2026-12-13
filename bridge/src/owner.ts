@@ -30,8 +30,15 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
     const state = await edits.inspect();
     const last = await edits.lastPublished();
     const receipt = last ? `<p>直近の承認で送信済みの commit</p><code>${last}</code>` : '';
+    if (state.status === 'blocked') {
+      return res.send(page('未完了の変更案があります', (state.reason === 'recovery_required'
+        ? '<p>保存記録を読み取れません。編集を停止しました。Bridge を停止し、README の復旧手順に従ってください。</p>'
+        : '<p>共有先に接続できず、送信結果を確認できません。接続を復旧してから開き直してください。</p>') + receipt));
+    }
     if (state.status === 'none' || state.status === 'published') {
-      return res.send(page('承認待ちの変更案はありません', receipt));
+      const latest = state.status === 'published' ? state.candidate : state.lastPublished;
+      return res.send(page('承認待ちの変更案はありません', receipt + (latest && latest !== last
+        ? `<p>直近の送信済み commit</p><code>${latest}</code>` : '')));
     }
     function ticket(candidate: string, scope: 'send' | 'retry' | 'discard') {
       // A Git commit binds the exact parent and tree, not just the displayed path list.
@@ -45,7 +52,9 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
           <input type="hidden" name="ticket" value="${ticket(state.candidate, 'retry')}">
           <button name="action" value="retry">再送</button>
           <button name="action" value="cancel">中断した依頼を取り消す</button>
-        </form>`));
+        </form>
+        ${state.move ? '<p>移動中に作業用 Vault にファイルが残った場合は、README の復旧手順で空の作業用 Vault に切り替えてください。</p>' : ''}
+        ${receipt}`));
     }
     if (state.status === 'restricted') {
       return res.send(review(null, ticket(state.candidate, 'discard'), receipt));

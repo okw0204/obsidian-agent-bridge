@@ -73,6 +73,7 @@ export function review(data: {
   current: string;
   source: string;
   reasons: string[];
+  reason: string;
   draft: { path: string; text: string | null; current?: { text: string | null | undefined } }[];
   merges: { from: string; path: string }[];
   changes: { path: string; before: string | null; after: string | null; current?: { text: string | null | undefined } }[];
@@ -81,7 +82,8 @@ export function review(data: {
   const retry = data && !data.reasons.length;
   const details = !data ? '<p class="warning">許可リスト外のノートが含まれるため、この変更案は表示・承認できません。</p>' : `
 ${data.current !== data.base ? '<p class="warning">共有状態が変わったため、承認できません。AI に最新版をもとに案を作り直すよう依頼するか、取り消してください。</p>'
-  : retry ? '<p class="warning">通常編集の送信が完了していません。内容を確認して再送するか、取り消してください。</p>' : ''}
+  : retry ? '<p class="warning">通常編集の送信が完了していません。内容を確認して再送するか、取り消してください。</p>'
+  : data.reason === 'publication_unconfirmed' ? '<p class="warning">承認後の送信が完了していません。再送には再承認が必要です。</p>' : ''}
 <p>${data.source === 'muse' ? 'Muse' : 'ChatGPT'} の変更案です。まだ共有先には反映していません。</p>
 <details>
   <summary>基準版と変更案の commit</summary>

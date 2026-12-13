@@ -263,6 +263,7 @@ fi
     async postReceive(script) {
       await writeFile(join(remote, 'hooks', 'post-receive'), `#!/bin/sh\n${script}\n`, { mode: 0o700 });
     },
+    breakJournal: () => writeFile(join(repo, 'bridge-edit.json'), '{"edit":'),
     async interrupt(command) {
       const gitPath = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
       await writeFile(join(root, 'git'), `#!/bin/sh
@@ -722,9 +723,72 @@ for (const command of ['read-tree', 'hash-object', 'write-tree', 'push']) {
     if (command === 'hash-object') assert.equal((await retry(candidate)).status, 200);
     else assert.equal((await decide(page.ticket, 'retry')).status, 200);
     assert.equal((await getNote(livePath)).body.text, initialText + '中断');
-    assert.equal((await retry(candidate)).status, 409);
+    assert.equal((await retry(candidate)).status, command === 'push' ? 200 : 409);
   });
 }
+
+test('Recovery keeps the draft separate when the PC has advanced', async t => {
+  const { interrupt, publish, get, retry, remoteHead } = await fixture(t, false, [], undefined, true);
+  await interrupt('write-tree');
+  const pc = await publish(livePath, 'PC');
+  const request = (await get('/api/proposal')).body;
+  assert.equal((await retry(request.candidate)).body.error, 'revision_changed');
+  const { candidate, reason } = (await get('/api/proposal')).body;
+  assert.equal(reason, 'revision_changed');
+  assert.equal((await get('/api/proposal', { candidate, path: livePath })).body.text, initialText + '中断');
+  assert.equal(remoteHead(), pc);
+});
+
+test('An incomplete request record blocks edits and explains recovery', async t => {
+  const { breakJournal, edit, initialCommit, get, baseUrl, remoteHead } = await fixture(t, false, [], undefined, true);
+  await breakJournal();
+  assert.equal((await get('/api/proposal')).body.reason, 'recovery_required');
+  assert.equal((await edit(initialCommit, [{ op: 'delete', path: livePath }])).body.error, 'recovery_required');
+  const { open } = await ownerLogin(t, baseUrl);
+  assert.match((await open()).html, /復旧/);
+  assert.equal(remoteHead(), initialCommit);
+});
+
+test('A narrowed allowlist permits only discard of an interrupted request', async t => {
+  const { interrupt, restart, get, baseUrl, remoteHead, initialCommit } = await fixture(t, false, [], undefined, true);
+  await interrupt('read-tree');
+  await restart([livePath]);
+  assert.deepEqual((await get('/api/proposal')).body, { status: 'restricted' });
+  const { open, decide } = await ownerLogin(t, baseUrl);
+  const page = await open();
+  assert.doesNotMatch(page.html, /再送/);
+  assert.equal((await decide(page.ticket, 'cancel')).status, 200);
+  assert.equal((await get('/api/proposal')).body.status, 'none');
+  assert.equal(remoteHead(), initialCommit);
+});
+
+test('After confirmation the last receipt survives restart and a later PC update', async t => {
+  const { edit, publish, initialCommit, remoteHead, restart, retry, get, baseUrl } = await fixture(t, false, [], undefined, true);
+  await edit(initialCommit, [{ op: 'append', path: livePath, text: 'AI' }]);
+  const candidate = remoteHead();
+  const next = await publish(relatedPath, 'PC', true);
+  await restart();
+  assert.equal((await get('/api/proposal')).body.lastPublished, candidate);
+  const { open } = await ownerLogin(t, baseUrl);
+  assert.ok((await open()).html.includes(candidate));
+  assert.equal((await retry(candidate)).body.commit, candidate);
+  assert.equal(remoteHead(), next);
+});
+
+test('A rejected approved push requires fresh owner action and reports the failed attempt', async t => {
+  const { edit, initialCommit, receivePack, restart, get, baseUrl, retry } = await fixture(t, false, [], undefined, true);
+  await receivePack('exit 1');
+  await edit(initialCommit, [{ op: 'delete', path: livePath }]);
+  const first = await ownerLogin(t, baseUrl);
+  assert.equal((await first.decide((await first.open()).ticket, 'approve')).status, 503);
+  await restart();
+  const proposal = (await get('/api/proposal')).body;
+  assert.equal(proposal.reason, 'publication_unconfirmed');
+  assert.equal((await retry(proposal.candidate)).body.error, 'approval_required');
+  t.mock.restoreAll();
+  const second = await ownerLogin(t, baseUrl);
+  assert.match((await second.open()).html, /再承認/);
+});
 
 test('A lost response followed by another commit never replays the append', async t => {
   const { edit, publish, initialCommit, remoteHead, postReceive, reconnectRemote, restart, retry, getNote } =

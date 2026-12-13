@@ -264,10 +264,10 @@ fi
       await writeFile(join(remote, 'hooks', 'post-receive'), `#!/bin/sh\n${script}\n`, { mode: 0o700 });
     },
     breakJournal: () => writeFile(join(repo, 'bridge-edit.json'), '{"edit":'),
-    async corruptText() {
+    async corruptText(byte) {
       const file = join(repo, 'bridge-edit.json');
       const bytes = await readFile(file);
-      bytes[bytes.indexOf('中断')] = 0xff;
+      bytes[bytes.indexOf('中断')] = byte;
       await writeFile(file, bytes);
     },
     async interrupt(command) {
@@ -755,13 +755,26 @@ test('An incomplete request record blocks edits and explains recovery', async t 
   assert.equal(remoteHead(), initialCommit);
 });
 
-test('Invalid UTF-8 in an interrupted append cannot become replacement text', async t => {
-  const { interrupt, get, corruptText, retry, initialCommit, remoteHead } = await fixture(t, false, [], undefined, true);
-  await interrupt('read-tree');
-  const { candidate } = (await get('/api/proposal')).body;
-  await corruptText();
-  assert.equal((await retry(candidate)).body.error, 'recovery_required');
-  assert.equal(remoteHead(), initialCommit);
+for (const byte of [0xff, 0xe5]) {
+  test(`A corrupted append cannot be sent even when its bytes still decode (${byte})`, async t => {
+    const { interrupt, get, corruptText, retry, initialCommit, remoteHead } = await fixture(t, false, [], undefined, true);
+    await interrupt('read-tree');
+    const { candidate } = (await get('/api/proposal')).body;
+    await corruptText(byte);
+    assert.equal((await retry(candidate)).body.error, 'recovery_required');
+    assert.equal(remoteHead(), initialCommit);
+  });
+}
+
+test('Retry reports a later update to a merge destination even when only the source was removed', async t => {
+  const { edit, publish, initialCommit, remoteHead, retry, baseUrl } = await fixture(t, false, [], undefined, true);
+  await edit(initialCommit, [{ op: 'merge', path: livePath, from: relatedPath, text: initialText }]);
+  const { open, decide } = await ownerLogin(t, baseUrl);
+  assert.equal((await decide((await open()).ticket, 'approve')).status, 200);
+  const candidate = remoteHead();
+  const next = await publish(livePath, 'PC', true);
+  assert.equal((await retry(candidate)).body.superseded, true);
+  assert.equal(remoteHead(), next);
 });
 
 test('A narrowed allowlist permits only discard of an interrupted request', async t => {

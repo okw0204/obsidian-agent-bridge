@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { access, constants, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,6 +45,7 @@ type Proposal = Candidate & Pick<z.infer<typeof metadata>, 'merges' | 'reasons' 
 };
 const journal = z.object({ id: revision, edit: editSchema, source: metadata.shape.source, branch: z.string(), date: z.string() });
 type Request = z.infer<typeof journal>;
+const checksum = (value: string) => createHash('sha256').update(value).digest('hex');
 type QueueState = { status: 'pending'; proposal: Proposal; shared: NoteSnapshot }
   | { status: 'interrupted'; candidate: string; reason: 'preparation_interrupted'; move: boolean }
   | { status: 'blocked'; reason: 'recovery_required' | 'shared_state_unavailable' }
@@ -126,7 +127,9 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     if (!isUtf8(raw)) return 'damaged';
     let request: Request;
     try {
-      request = journal.parse(JSON.parse(raw.toString()));
+      const record = z.object({ digest: revision, request: journal }).parse(JSON.parse(raw.toString()));
+      if (record.digest !== checksum(JSON.stringify(record.request))) return 'damaged';
+      request = record.request;
     } catch (error) {
       if (error instanceof SyntaxError || error instanceof z.ZodError) return 'damaged';
       throw error;
@@ -227,9 +230,12 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     // Reconstruct a stale draft for comparison only, never apply its offsets to newer text.
     const view = stale ? await snapshot(commit) : latest;
     if (move && !moveVault) return failure(503, 'move_unavailable');
-    const request = resume ?? { edit, source, branch, id: randomBytes(32).toString('hex'), date: new Date().toISOString() };
+    const request = resume ?? { id: randomBytes(32).toString('hex'), edit, source, branch, date: new Date().toISOString() };
     // A partial write must remain visible and block further edits after a crash.
-    if (!resume) await writeFile(requestFile, JSON.stringify(request), { mode: 0o600, flag: 'wx', flush: true });
+    if (!resume) {
+      const data = JSON.stringify(request);
+      await writeFile(requestFile, `{"digest":"${checksum(data)}","request":${data}}`, { mode: 0o600, flag: 'wx', flush: true });
+    }
     let prepared = false;
     const result = await workspace(commit, source, async context => {
       const { git, work } = context;
@@ -392,7 +398,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
   }
 
   async function send({ git, work, env }: Workspace,
-    { base: commit, candidate, paths, source }: Candidate, expires?: number) {
+    { base: commit, candidate, paths, source, merges = [] }: Candidate & { merges?: Proposal['merges'] }, expires?: number) {
     if ((await snapshot()).commit !== commit) return failure(409, 'revision_changed');
     // Compare the advertised old tip, then let a normal push enforce it on the remote.
     const hooks = (await git('rev-parse', '--path-format=absolute', '--git-path', 'hooks')).trimEnd();
@@ -417,12 +423,12 @@ fi
     if (candidate !== confirmed) {
       if (!await inHistory(candidate, confirmed)) return !sent && confirmed !== commit
         ? failure(409, 'revision_changed') : failure(503, 'publication_unconfirmed');
-      superseded = await changedSince(candidate, confirmed, paths);
+      superseded = await changedSince(candidate, confirmed, targets(paths, merges));
     }
     return { status: 200, body: { commit: candidate, paths, source, ...(superseded ? { superseded } : {}) } };
   }
 
-  async function changedSince(candidate: string, confirmed: string, paths: string[]) {
+  async function changedSince(candidate: string, confirmed: string, paths: Set<string>) {
     return candidate !== confirmed && (await local('--literal-pathspecs', 'diff-tree', '-r', '--name-only', '-z',
       candidate, confirmed, '--', ...paths)).length !== 0;
   }
@@ -448,8 +454,8 @@ fi
       && candidate === await resolveRef(publishedRef)) {
       const tip = (await snapshot()).commit;
       if (!await inHistory(candidate, tip)) return failure(409, 'revision_changed');
-      const { paths } = await readDraft(candidate);
-      const superseded = await changedSince(candidate, tip, paths);
+      const { paths, info } = await readDraft(candidate);
+      const superseded = await changedSince(candidate, tip, targets(paths, info.merges));
       return { status: 200, body: { status: 'published', commit: candidate, ...(superseded ? { superseded } : {}) } };
     }
     if ((state.status === 'interrupted' || (state.status === 'restricted' && state.interrupted))

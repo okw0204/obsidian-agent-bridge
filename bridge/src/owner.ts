@@ -31,10 +31,10 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
     // Never use a client-supplied revision to open arbitrary local Git objects.
     const selected = batches.find(batch => batch.commit === req.params.commit);
     if (!selected) return res.sendStatus(404);
-    const batch = await edits.batch(selected.commit, shared.commit, batches);
+    const batch = await edits.batch(selected, shared.commit, batches);
     if (!batch) return res.status(403).send(page('編集履歴を表示できません',
       '<p>現在の許可リストに含まれないノートがあります。</p>'));
-    const before = await snapshot(batch.base);
+    const before = await snapshot(selected.base);
     const after = await snapshot(selected.commit);
     const originals = await before.entries(batch.paths);
     const published = await after.entries(batch.paths);
@@ -42,7 +42,7 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
     const changes = [];
     for (const path of batch.paths) {
       const later = batch.later.get(path);
-      const from = batch.merges.find(merge => merge.path === path)?.from;
+      const from = selected.merges.find(merge => merge.path === path)?.from;
       const unchanged = from !== undefined && originals.get(path) === published.get(path);
       changes.push({
         path, from, unchanged,
@@ -51,7 +51,7 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
         later: later ? { ...later, text: await contents(shared, current.get(later.path)) } : undefined,
       });
     }
-    return res.send(historyDetail(selected, batch.base, shared.commit, changes));
+    return res.send(historyDetail(selected, shared.commit, changes));
   });
 
   const key = randomBytes(32);

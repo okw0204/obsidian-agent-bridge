@@ -68,7 +68,8 @@ function note(value: string | null | undefined): string {
   if (value === undefined) return '<p>UTF-8 で表示できません。</p>';
   if (value === null) return '<p>ファイルなし</p>';
   if (value === '') return '<p>空のファイル</p>';
-  return `<pre><code dir="auto">${display(value, true)}</code></pre>`;
+  return `<pre><code dir="auto">${display(value, true)}</code></pre>`
+    + (value.endsWith('\n') || value.endsWith('\r') ? '' : '<small>末尾に改行なし</small>');
 }
 
 export function historyList(batches: Batch[]) {
@@ -82,7 +83,7 @@ export function historyList(batches: Batch[]) {
     </section>`).join('')}`);
 }
 
-export function historyDetail(batch: Batch, base: string, current: string, changes: {
+export function historyDetail(batch: Batch, current: string, changes: {
   path: string; from?: string; unchanged: boolean; before: string | null | undefined; after: string | null | undefined;
   later?: { path: string; commit: string; text: string | null | undefined };
 }[]) {
@@ -90,7 +91,7 @@ export function historyDetail(batch: Batch, base: string, current: string, chang
     <dl>
       <dt>編集依頼 ID</dt><dd><code>${display(batch.requestId)}</code></dd>
       <dt>編集バッチ ID（${batch.source === 'muse' ? 'Muse' : 'ChatGPT'}）</dt><dd><code>${batch.id}</code></dd>
-      <dt>変更前の commit</dt><dd><code>${base}</code></dd>
+      <dt>変更前の commit</dt><dd><code>${batch.base}</code></dd>
       <dt>共有先に反映した commit</dt><dd><code>${batch.commit}</code></dd>
       <dt>現在の共有先の commit</dt><dd><code>${current}</code></dd>
     </dl>

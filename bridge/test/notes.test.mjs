@@ -630,6 +630,25 @@ test('The owner can trace one request across batches without confusing later edi
   assert.equal(remoteHead(), pc);
 });
 
+test('The owner can inspect pre-request-ID Bridge edits with plain messages and UUID batch IDs', async t => {
+  const { initialCommit, baseUrl, publish, remoteGit } = await fixture(t, false, [], undefined, true);
+  const firstTree = await publish(livePath, '旧版の通常編集');
+  const secondTree = await publish(livePath, '旧版の承認済み編集');
+  const legacy = (tree, parent, message) => remoteGit('-c', 'user.name=Obsidian Bridge',
+    '-c', 'user.email=bridge@users.noreply.github.com', 'commit-tree', `${tree}^{tree}`, '-p', parent, '-m', message);
+  const first = legacy(firstTree, initialCommit, 'Publish note edit (chatgpt)');
+  const id = 'f4263b3f-8c4d-488b-a431-d32f60e96d20';
+  const second = legacy(secondTree, first, JSON.stringify({ source: 'muse', branch, reasons: [], merges: [], id }));
+  remoteGit('update-ref', `refs/heads/${branch}`, second, secondTree);
+  const { history } = await ownerLogin(t, baseUrl);
+  const list = await (await history()).text();
+  assert.ok(list.includes(`/owner/history/${first}`) && list.includes(`/owner/history/${second}`));
+  assert.match(await (await history(first)).text(), /ChatGPT[\s\S]*共有ノート[\s\S]*旧版の通常編集/);
+  const html = await (await history(second)).text();
+  assert.ok(html.includes(id));
+  assert.match(html, /旧版の通常編集[\s\S]*旧版の承認済み編集/);
+});
+
 test('History follows moves after restart without substituting a new note at the old path', async t => {
   const destination = 'Archive/移動先.md';
   const { edit, enableMoves, initialCommit, baseUrl, restart, publish } =
@@ -652,6 +671,16 @@ test('History follows moves after restart without substituting a new note at the
   const restricted = await (await ownerLogin(t, baseUrl)).history(first.body.commit);
   assert.equal(restricted.status, 403);
   assert.doesNotMatch(await restricted.text(), /移動先\.md|移動後の PC 編集/);
+});
+
+test('History makes a final newline visible when it is the only change', async t => {
+  const { edit, publish, baseUrl } = await fixture(t, false, [], undefined, true);
+  const before = await publish(livePath, '末尾');
+  const { body } = await edit(before, [{ op: 'append', path: livePath, text: '\n' }]);
+  const { history } = await ownerLogin(t, baseUrl);
+  const html = await (await history(body.commit)).text();
+  assert.match(html, /変更前<\/h3>[\s\S]*末尾に改行なし[\s\S]*変更後（反映時）[\s\S]*末尾\n/);
+  assert.equal(html.match(/末尾に改行なし/g).length, 1);
 });
 
 test('A merge restoring the published text still counts as a later change', async t => {
@@ -999,14 +1028,14 @@ test('Restoring a temporarily omitted path cannot bypass a PC conflict', async t
 
 test('An automatic resubmission is recognized after losing the confirmation fetch', async t => {
   const { edit, publish, get, initialCommit, remoteHead, postReceive, reconnectRemote } = await fixture(t, false, [], undefined, true);
-  await edit(initialCommit, [{ op: 'delete', path: livePath }]);
+  const { body: { requestId } } = await edit(initialCommit, [{ op: 'delete', path: livePath }]);
   const { candidate } = (await get('/api/proposal')).body;
   const pc = await publish(relatedPath, 'PC');
   await postReceive('mv "$PWD" "$(dirname "$PWD")/disconnected.git"');
   assert.equal((await edit(pc, [{ op: 'append', path: livePath, text: 'AI' }], undefined, candidate)).status, 503);
   await reconnectRemote();
   assert.notEqual(remoteHead(), pc);
-  assert.deepEqual((await get('/api/proposal')).body, { status: 'published', candidate: remoteHead() });
+  assert.deepEqual((await get('/api/proposal')).body, { status: 'published', candidate: remoteHead(), requestId });
 });
 
 test('The owner can identify a merge destination even when only its source changes', async t => {

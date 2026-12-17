@@ -33,17 +33,18 @@ export const editSchema = z.strictObject({
 });
 
 type Edit = z.infer<typeof editSchema>;
-type Source = 'muse' | 'chatgpt';
+const sourceSchema = z.enum(['muse', 'chatgpt']);
+type Source = z.infer<typeof sourceSchema>;
 type Result = { status: number; body: object };
 export const ownerAction = z.enum(['approve', 'retry', 'reject', 'cancel']);
 export const retrySchema = z.strictObject({ retry: revision });
 const metadata = z.object({
-  id: revision, requestId: requestId.optional(),
-  source: z.enum(['muse', 'chatgpt']), reasons: z.array(z.string()), branch: z.string(),
+  id: z.union([revision, z.uuidv4()]), requestId: requestId.optional(),
+  source: sourceSchema, reasons: z.array(z.string()), branch: z.string(),
   conflicted: z.boolean().optional(),
   move: z.object({ path: z.string(), to: z.string() }).optional(),
   merges: z.array(z.object({ from: z.string(), path: z.string() })),
-});
+}).transform(info => ({ ...info, requestId: info.requestId ?? info.id }));
 interface Candidate { base: string; candidate: string; paths: string[]; source: Source; requestId: string }
 export interface Batch {
   requestId: string;
@@ -51,25 +52,27 @@ export interface Batch {
   commit: string;
   date: string;
   source: Source;
+  base: string;
   move?: z.infer<typeof metadata>['move'];
+  merges: z.infer<typeof metadata>['merges'];
 }
 type Proposal = Candidate & Pick<z.infer<typeof metadata>, 'merges' | 'reasons' | 'conflicted'> & {
   original?: { candidate: string; paths: string[] };
   reason: string;
 };
-const journal = z.object({ id: revision, edit: editSchema, source: metadata.shape.source, branch: z.string(), date: z.string() });
+const journal = z.object({ id: revision, edit: editSchema, source: sourceSchema, branch: z.string(), date: z.string() });
 type Request = z.infer<typeof journal>;
 const checksum = (value: string) => createHash('sha256').update(value).digest('hex');
 type QueueState = { status: 'pending'; proposal: Proposal; shared: NoteSnapshot }
   | { status: 'interrupted'; candidate: string; reason: 'preparation_interrupted'; move: boolean }
   | { status: 'blocked'; reason: 'recovery_required' | 'shared_state_unavailable' }
   | { status: 'restricted'; candidate: string; interrupted?: boolean }
-  | { status: 'published'; candidate: string } | { status: 'none'; lastPublished?: string };
+  | { status: 'published'; candidate: string; requestId: string } | { status: 'none'; lastPublished?: string };
 type Action = z.infer<typeof ownerAction>;
 export interface ApprovalQueue {
   history(tip: string): Promise<Batch[]>;
-  batch(commit: string, tip: string, batches: Batch[]): Promise<{
-    base: string; paths: string[]; merges: Proposal['merges']; later: Map<string, { path: string; commit: string }>;
+  batch(selected: Batch, tip: string, batches: Batch[]): Promise<{
+    paths: string[]; later: Map<string, { path: string; commit: string }>;
   } | undefined>;
   inspect(): Promise<QueueState>;
   lastApproved(): Promise<string>;
@@ -123,11 +126,20 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     return new Set([...paths, ...merges.map(op => op.path)]);
   }
 
+  async function changedPaths(base: string, candidate: string) {
+    const paths = (await local('diff-tree', '-r', '--no-renames', '--name-only', '-z', base, candidate)).split('\0');
+    paths.pop();
+    return paths;
+  }
+
+  function visiblePaths(paths: string[], merges: Batch['merges']) {
+    return paths.every(path => allowed.has(path)) && merges.every(op => allowed.has(op.path) && allowed.has(op.from));
+  }
+
   async function readDraft(candidate: string) {
     const [base, message] = (await local('show', '-s', '--format=%P%n%B', candidate)).split('\n');
     const info = metadata.parse(JSON.parse(message!));
-    const paths = (await local('diff-tree', '-r', '--no-renames', '--name-only', '-z', base!, candidate)).split('\0');
-    paths.pop();
+    const paths = await changedPaths(base!, candidate);
     if (info.branch !== branch || !paths.length) throw new Error('変更案と現在の共有設定が一致しません');
     return { base: base!, info, paths };
   }
@@ -135,31 +147,34 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
   async function history(tip: string) {
     // Stream only commit headers; note bodies are read for the selected batch only.
     const log = spawn('git', ['log', '--no-merges', '--min-parents=1', '--committer=<bridge@users.noreply.github.com>',
-      '--grep=^{"source":', '--format=%H %cI %s', tip, '--'],
+      '--grep=^{"source":', '--grep=^Publish note edit ', '--format=%H %P %cI %s', tip, '--'],
       { cwd: repo, env: gitEnv, timeout: 15_000, stdio: ['ignore', 'pipe', 'ignore'] });
     const closed = once(log, 'close');
     const batches: Batch[] = [];
     for await (const line of createInterface({ input: log.stdout })) {
-      const match = /^([a-f0-9]+) (\S+) (.+)$/s.exec(line);
+      const match = /^([a-f0-9]+) ([a-f0-9]+) (\S+) (.+)$/s.exec(line);
       if (!match) continue;
+      const [, commit, base, date, message] = match;
+      // Before approval support, automatic edits had only a source and a commit.
+      const legacy = /^Publish note edit \((muse|chatgpt)\)$/.exec(message!);
       let value;
       try {
-        value = JSON.parse(match[3]!);
+        value = legacy ? { source: legacy[1], id: commit, branch, reasons: [], merges: [] } : JSON.parse(message!);
       } catch {
         continue;
       }
       const info = metadata.safeParse(value);
       if (!info.success || info.data.branch !== branch) continue;
-      const { id, source, requestId = id } = info.data;
-      batches.push({ commit: match[1]!, date: match[2]!, source, id, requestId, move: info.data.move });
+      const { id, source, requestId, move, merges } = info.data;
+      batches.push({ commit: commit!, base: base!, date: date!, source, id, requestId, move, merges });
     }
     if ((await closed)[0] !== 0) throw new NoteReadError(503);
     return batches;
   }
 
-  async function batch(commit: string, tip: string, batches: Batch[]) {
-    const draft = await visibleDraft(commit);
-    if (!draft) return;
+  async function batch({ base, commit, merges }: Batch, tip: string, batches: Batch[]) {
+    const changed = await changedPaths(base, commit);
+    if (!visiblePaths(changed, merges)) return;
     const later = new Map<string, { path: string; commit: string }>();
     const moves = new Map<string, Map<string, string>>();
     for (const batch of batches) {
@@ -170,8 +185,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     }
     const log = ['--literal-pathspecs', 'log', '--full-history', '--simplify-merges', '--show-pulls',
       '--ancestry-path', '--format=%H'];
-    const { merges } = draft.info;
-    const paths = [...targets(draft.paths, merges)];
+    const paths = [...targets(changed, merges)];
     for (const original of paths) {
       let path = original;
       let since = commit;
@@ -190,7 +204,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       const last = since === tip ? '' : (await local(...log, '-1', `${since}..${tip}`, '--', path)).trim();
       if (last || since !== commit) later.set(original, { path, commit: last || since });
     }
-    return { base: draft.base, paths, merges, later };
+    return { paths, later };
   }
 
   const requestFile = join(repo, 'bridge-edit.json');
@@ -245,8 +259,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       const draft = await readDraft(first);
       original = { candidate: first, paths: [...targets(draft.paths, draft.info.merges)] };
     }
-    if (paths.some(path => !allowed.has(path)) || original?.paths.some(path => !allowed.has(path))
-      || info.merges.some(op => !allowed.has(op.path) || !allowed.has(op.from))) {
+    if (!visiblePaths(paths, info.merges) || original?.paths.some(path => !allowed.has(path))) {
       return;
     }
     return { base, info, paths, original };
@@ -264,13 +277,13 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     if (await inHistory(candidate, shared.commit)) {
       const info = draft?.info ?? (await readDraft(candidate)).info;
       await finish(candidate, info.reasons.length ? 'approved' : 'automatic');
-      return { status: 'published', candidate };
+      return { status: 'published', candidate, requestId: info.requestId };
     }
     if (!draft) return { status: 'restricted', candidate };
     const { base, info, paths, original } = draft;
     return {
       status: 'pending', shared, proposal: {
-        base, candidate, paths, source: info.source, requestId: info.requestId ?? info.id,
+        base, candidate, paths, source: info.source, requestId: info.requestId,
         reasons: info.reasons, merges: info.merges, original,
         conflicted: info.conflicted, reason: shared.commit !== base ? 'revision_changed'
           : info.reasons.length && await resolveRef(attemptRef) !== candidate ? 'approval_required' : 'publication_unconfirmed',
@@ -545,7 +558,7 @@ fi
       const superseded = await changedSince(candidate, tip, targets(paths, info.merges));
       return {
         status: 200, body: {
-          status: 'published', commit: candidate, requestId: info.requestId ?? info.id,
+          status: 'published', commit: candidate, requestId: info.requestId,
           ...(superseded ? { superseded } : {})
         }
       };

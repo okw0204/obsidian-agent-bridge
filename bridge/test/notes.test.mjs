@@ -631,7 +631,7 @@ test('The owner can trace one request across batches without confusing later edi
 });
 
 test('The owner can inspect pre-request-ID Bridge edits with plain messages and UUID batch IDs', async t => {
-  const { initialCommit, baseUrl, publish, remoteGit } = await fixture(t, false, [], undefined, true);
+  const { initialCommit, baseUrl, publish, remoteGit, edit } = await fixture(t, false, [], undefined, true);
   const firstTree = await publish(livePath, '旧版の通常編集');
   const secondTree = await publish(livePath, '旧版の承認済み編集');
   const legacy = (tree, parent, message) => remoteGit('-c', 'user.name=Obsidian Bridge',
@@ -640,8 +640,12 @@ test('The owner can inspect pre-request-ID Bridge edits with plain messages and 
   const id = 'f4263b3f-8c4d-488b-a431-d32f60e96d20';
   const second = legacy(secondTree, first, JSON.stringify({ source: 'muse', branch, reasons: [], merges: [], id }));
   remoteGit('update-ref', `refs/heads/${branch}`, second, secondTree);
+  const next = await edit(second, [{ op: 'append', path: livePath, text: '別依頼' }], undefined, undefined, first);
+  assert.equal(next.status, 200);
   const { history } = await ownerLogin(t, baseUrl);
   const list = await (await history()).text();
+  const group = list.split('<section>').find(section => section.includes(`/owner/history/${first}`));
+  assert.ok(!group.includes(next.body.commit) && !group.includes(`/owner/history/${second}`));
   assert.ok(list.includes(`/owner/history/${first}`) && list.includes(`/owner/history/${second}`));
   assert.match(await (await history(first)).text(), /ChatGPT[\s\S]*共有ノート[\s\S]*旧版の通常編集/);
   const html = await (await history(second)).text();
@@ -681,6 +685,10 @@ test('History makes a final newline visible when it is the only change', async t
   const html = await (await history(body.commit)).text();
   assert.match(html, /変更前<\/h3>[\s\S]*末尾に改行なし[\s\S]*変更後（反映時）[\s\S]*末尾\n/);
   assert.equal(html.match(/末尾に改行なし/g).length, 1);
+  const cr = await publish(livePath, '末尾\r', true);
+  const changed = await edit(cr, [{ op: 'append', path: livePath, text: '\n' }]);
+  const crlf = await (await history(changed.body.commit)).text();
+  assert.match(crlf, /末尾の改行：CR<\/small>[\s\S]*末尾の改行：CRLF<\/small>/);
 });
 
 test('A merge restoring the published text still counts as a later change', async t => {

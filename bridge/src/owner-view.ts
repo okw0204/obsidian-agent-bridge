@@ -68,16 +68,17 @@ function note(value: string | null | undefined): string {
   if (value === undefined) return '<p>UTF-8 で表示できません。</p>';
   if (value === null) return '<p>ファイルなし</p>';
   if (value === '') return '<p>空のファイル</p>';
-  return `<pre><code dir="auto">${display(value, true)}</code></pre>`
-    + (value.endsWith('\n') || value.endsWith('\r') ? '' : '<small>末尾に改行なし</small>');
+  const ending = value.endsWith('\r\n') ? 'CRLF' : value.endsWith('\n') ? 'LF' : value.endsWith('\r') ? 'CR' : '';
+  return `<pre><code dir="auto">${display(value, true)}</code></pre>
+    <small>${ending ? `末尾の改行：${ending}` : '末尾に改行なし'}</small>`;
 }
 
 export function historyList(batches: Batch[]) {
-  const requests = Map.groupBy(batches, batch => batch.requestId);
+  const requests = Map.groupBy(batches, batch => batch.requestId ?? batch);
   if (!requests.size) return page('編集履歴', '<p>共有先に反映済みの編集バッチはありません。</p>');
   return page('編集履歴', `<p>編集依頼ごとに、共有先に反映したバッチを新しい順に表示します。日時はバッチの作成時刻です。</p>
     ${Array.from(requests, ([id, group]) => `<section>
-      <h2>依頼 <code>${display(id)}</code>（${group.length} 件）</h2>
+      <h2>${typeof id === 'string' ? `依頼 <code>${display(id)}</code>` : '依頼 ID なし'}（${group.length} 件）</h2>
       ${group.map(batch => `<p><a href="/owner/history/${batch.commit}">${batch.source === 'muse' ? 'Muse' : 'ChatGPT'}
         · ${display(batch.date)}<br><code>${batch.commit}</code></a></p>`).join('')}
     </section>`).join('')}`);
@@ -89,7 +90,7 @@ export function historyDetail(batch: Batch, current: string, changes: {
 }[]) {
   return page('編集バッチの変更内容', `
     <dl>
-      <dt>編集依頼 ID</dt><dd><code>${display(batch.requestId)}</code></dd>
+      <dt>編集依頼 ID</dt><dd>${batch.requestId ? `<code>${display(batch.requestId)}</code>` : '記録なし'}</dd>
       <dt>編集バッチ ID（${batch.source === 'muse' ? 'Muse' : 'ChatGPT'}）</dt><dd><code>${batch.id}</code></dd>
       <dt>変更前の commit</dt><dd><code>${batch.base}</code></dd>
       <dt>共有先に反映した commit</dt><dd><code>${batch.commit}</code></dd>

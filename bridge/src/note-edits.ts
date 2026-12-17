@@ -44,10 +44,10 @@ const metadata = z.object({
   conflicted: z.boolean().optional(),
   move: z.object({ path: z.string(), to: z.string() }).optional(),
   merges: z.array(z.object({ from: z.string(), path: z.string() })),
-}).transform(info => ({ ...info, requestId: info.requestId ?? info.id }));
+});
 interface Candidate { base: string; candidate: string; paths: string[]; source: Source; requestId: string }
 export interface Batch {
-  requestId: string;
+  requestId?: string;
   id: string;
   commit: string;
   date: string;
@@ -141,7 +141,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     const info = metadata.parse(JSON.parse(message!));
     const paths = await changedPaths(base!, candidate);
     if (info.branch !== branch || !paths.length) throw new Error('変更案と現在の共有設定が一致しません');
-    return { base: base!, info, paths };
+    return { base: base!, info: { ...info, requestId: info.requestId ?? info.id }, paths };
   }
 
   async function history(tip: string) {

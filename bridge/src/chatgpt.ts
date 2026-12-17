@@ -88,8 +88,10 @@ export function mountChatGPT(app: express.Express, config: ChatGPTConfig,
     res.json({ resource, authorization_servers: [origin.origin], scopes_supported: scopes, bearer_methods_supported: ['header'] });
   });
   const interaction: express.RequestHandler = async (req, res) => {
-    res.set('Content-Security-Policy', "default-src 'none'; form-action 'self'; frame-ancestors 'none'");
-    res.set('Referrer-Policy', 'no-referrer');
+    // Browsers also check form-action on the final OAuth redirect.
+    res.set('Content-Security-Policy', `default-src 'none'; form-action 'self' ${redirect.origin}; frame-ancestors 'none'`);
+    // no-referrer makes browsers send Origin: null on the consent form POST.
+    res.set('Referrer-Policy', 'same-origin');
     if (req.method === 'POST' && req.get('Origin') !== origin.origin) { res.sendStatus(403); return; }
     const details = await provider.interactionDetails(req, res).catch(() => undefined);
     const clientId = details?.params.client_id;

@@ -1428,11 +1428,17 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
   assert.match(interaction, /\/connect\//);
   const consentPage = await request(interaction, { headers: { cookie: cookie() } });
   assert.equal(consentPage.status, 200);
+  assert.equal(consentPage.headers.get('referrer-policy'), 'same-origin');
   const consentText = await consentPage.text();
   assert.match(consentText, /ノートと添付ファイルの読み取りを許可/);
   assert.equal(consentText.includes('通常編集も許可'), write);
   const consent = key => request(interaction, { method: 'POST', headers: { origin: baseUrl, cookie: cookie() },
     body: new URLSearchParams({ key }) });
+  const opaqueOrigin = await request(interaction, {
+    method: 'POST', headers: { origin: 'null', cookie: cookie() },
+    body: new URLSearchParams({ key: chatgpt.connectionKey }),
+  });
+  assert.equal(opaqueOrigin.status, 403);
   assert.equal((await consent(museToken)).status, 401);
   response = remember(await consent(chatgpt.connectionKey));
   for (let hop = 0; hop < 5; hop++) {

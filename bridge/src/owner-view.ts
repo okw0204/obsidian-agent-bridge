@@ -34,6 +34,7 @@ export function page(title: string, content: string): string {
   dd { margin: 0 0 .75rem; }
   a { color: #075067; text-underline-offset: .2em; }
   footer a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+  section a { display: block; min-height: 2.75rem; }
   :focus-visible { outline: 3px solid #075067; outline-offset: 3px; }
   details { border-block-start: 1px solid #a0a9ad; }
   summary { cursor: pointer; box-sizing: border-box; min-height: 2.75rem; padding: .65rem .25rem; }
@@ -121,8 +122,8 @@ export function review(data: {
   const retry = data && !data.reasons.length;
   const details = !data ? '<p class="warning">許可リスト外のノートが含まれるため、この変更案は表示・承認できません。</p>' : `
 ${data.current !== data.base ? '<p class="warning">共有状態が変わったため、承認できません。AI に最新版をもとに案を作り直すよう依頼するか、取り消してください。</p>'
-      : retry ? '<p class="warning">通常編集の送信が完了していません。内容を確認して再送するか、取り消してください。</p>'
-        : data.reason === 'publication_unconfirmed' ? '<p class="warning">承認後の送信が完了していません。再送には再承認が必要です。</p>' : ''}
+  : retry ? '<p class="warning">通常編集の送信が完了していません。内容を確認して再送するか、取り消してください。</p>'
+  : data.reason === 'publication_unconfirmed' ? '<p class="warning">承認後の送信が完了していません。再送には再承認が必要です。</p>' : ''}
 <p>${data.source === 'muse' ? 'Muse' : 'ChatGPT'} の変更案です。まだ共有先には反映していません。</p>
 <details>
   <summary>基準版と変更案の commit</summary>

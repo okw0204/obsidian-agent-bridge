@@ -135,7 +135,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     const closed = once(log, 'close');
     const batches: Batch[] = [];
     for await (const line of createInterface({ input: log.stdout })) {
-      const match = /^([a-f0-9]+) (\S+) (.+)$/.exec(line);
+      const match = /^([a-f0-9]+) (\S+) (.+)$/s.exec(line);
       if (!match) continue;
       let value;
       try {
@@ -159,7 +159,8 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     if (commit !== tip) {
       for (const path of draft.paths) {
         // Comparing endpoints alone misses changes that were subsequently undone.
-        const last = await local('--literal-pathspecs', 'log', '-1', '--format=%H', `${commit}..${tip}`, '--', path);
+        const last = await local('--literal-pathspecs', 'log', '--full-history', '--simplify-merges', '--show-pulls',
+          '--ancestry-path', '-1', '--format=%H', `${commit}..${tip}`, '--', path);
         if (last) later.set(path, last.trim());
       }
     }
@@ -204,10 +205,8 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       if (!permitted(request.edit) || (request.edit.resolve && !await visibleDraft(request.edit.resolve))) {
         return { status: 'restricted', candidate: request.id, interrupted: true };
       }
-      return {
-        status: 'interrupted', candidate: request.id, reason: 'preparation_interrupted',
-        move: request.edit.operations[0]?.op === 'move'
-      };
+      return { status: 'interrupted', candidate: request.id, reason: 'preparation_interrupted',
+        move: request.edit.operations[0]?.op === 'move' };
     }
     return inspectCandidate();
   }
@@ -257,12 +256,10 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
   async function workspace(commit: string, source: Source, run: (context: Workspace) => Promise<Result>) {
     const work = await mkdtemp(join(tmpdir(), 'bridge-edit-'));
     try {
-      const env = {
-        ...gitEnv, GIT_INDEX_FILE: join(work, 'index'),
+      const env = { ...gitEnv, GIT_INDEX_FILE: join(work, 'index'),
         GIT_AUTHOR_NAME: `Obsidian Bridge (${source})`, GIT_AUTHOR_EMAIL: 'bridge@users.noreply.github.com',
         GIT_COMMITTER_NAME: 'Obsidian Bridge', GIT_COMMITTER_EMAIL: 'bridge@users.noreply.github.com',
-        BRIDGE_PUSH_BASE: commit, BRIDGE_PUSH_REF: shared, BRIDGE_PRE_PUSH: ''
-      };
+        BRIDGE_PUSH_BASE: commit, BRIDGE_PUSH_REF: shared, BRIDGE_PRE_PUSH: '' };
       const git = async (...args: string[]) => (await exec('git', args, { cwd: repo, env, timeout: 15_000 })).stdout;
       return await run({ git, work, env });
     } finally {
@@ -499,16 +496,14 @@ fi
 
   function serialize<T>(run: () => Promise<T>) {
     const result = tail.then(run);
-    tail = result.then(() => { }, () => { });
+    tail = result.then(() => {}, () => {});
     return result;
   }
 
   function unavailable(error: unknown) {
-    if (error instanceof UnclearLink) return {
-      status: 409, body: {
-        error: 'link_confirmation_required', question: `${error.path} の ${error.raw} はどこを参照しますか？`,
-      }
-    };
+    if (error instanceof UnclearLink) return { status: 409, body: {
+      error: 'link_confirmation_required', question: `${error.path} の ${error.raw} はどこを参照しますか？`,
+    } };
     return failure(503, error instanceof NoteReadError ? 'shared_state_unavailable' : 'edit_unavailable');
   }
 

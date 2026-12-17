@@ -97,10 +97,8 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
       const original = await contents(before, originals.get(path));
       const proposedText = await contents(after, proposed.get(path));
       if (original === undefined || proposedText === undefined) throw new Error('変更内容を UTF-8 で表示できません');
-      changes.push({
-        path, before: original, after: proposedText,
-        current: current.get(path) === originals.get(path) ? undefined : { text: await contents(shared, current.get(path)) }
-      });
+      changes.push({ path, before: original, after: proposedText,
+        current: current.get(path) === originals.get(path) ? undefined : { text: await contents(shared, current.get(path)) } });
     }
     const draft = [];
     if (proposal.original) {

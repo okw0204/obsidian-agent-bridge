@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { NoteSnapshot } from './git-notes.js';
 import { ownerAction, type ApprovalQueue } from './note-edits.js';
 import { ownerRouter, type OwnerConfig } from './owner-login.js';
-import { page, review } from './owner-view.js';
+import { historyList, historyDetail, page, review } from './owner-view.js';
 
 const decision = z.strictObject({ action: ownerAction, ticket: z.string() });
 
@@ -23,6 +23,32 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
     res.set('Referrer-Policy', 'same-origin');
     next();
   }, router);
+
+  router.get('/history{/:commit}', async (req, res) => {
+    const shared = await snapshot();
+    const batches = await edits.history(shared.commit);
+    if (!req.params.commit) return res.send(historyList(batches));
+    // Never use a client-supplied revision to open arbitrary local Git objects.
+    const selected = batches.find(batch => batch.commit === req.params.commit);
+    if (!selected) return res.sendStatus(404);
+    const batch = await edits.batch(selected.commit, shared.commit);
+    if (!batch) return res.status(403).send(page('編集履歴を表示できません',
+      '<p>現在の許可リストに含まれないノートがあります。</p>'));
+    const before = await snapshot(batch.base);
+    const after = await snapshot(selected.commit);
+    const originals = await before.entries(batch.paths);
+    const published = await after.entries(batch.paths);
+    const current = await shared.entries([...batch.later.keys()]);
+    const changes = [];
+    for (const path of batch.paths) {
+      const later = batch.later.get(path);
+      changes.push({
+        path, before: await contents(before, originals.get(path)), after: await contents(after, published.get(path)),
+        later: later ? { commit: later, text: await contents(shared, current.get(path)) } : undefined,
+      });
+    }
+    return res.send(historyDetail(selected, batch.base, shared.commit, changes));
+  });
 
   const key = randomBytes(32);
   const sign = (session: string, payload: string) => createHmac('sha256', key).update(session).update(payload).digest('base64url');
@@ -71,8 +97,10 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
       const original = await contents(before, originals.get(path));
       const proposedText = await contents(after, proposed.get(path));
       if (original === undefined || proposedText === undefined) throw new Error('変更内容を UTF-8 で表示できません');
-      changes.push({ path, before: original, after: proposedText,
-        current: current.get(path) === originals.get(path) ? undefined : { text: await contents(shared, current.get(path)) } });
+      changes.push({
+        path, before: original, after: proposedText,
+        current: current.get(path) === originals.get(path) ? undefined : { text: await contents(shared, current.get(path)) }
+      });
     }
     const draft = [];
     if (proposal.original) {

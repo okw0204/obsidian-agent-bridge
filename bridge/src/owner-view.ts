@@ -1,3 +1,5 @@
+import type { Batch } from './note-edits.js';
+
 const entities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
 function escapeHtml(value: string): string {
@@ -56,15 +58,52 @@ export function page(title: string, content: string): string {
 <h1>${heading}</h1>
 ${content}
 </main>
-<footer><a href="/owner">承認ページを再読み込み</a></footer>
+<footer><a href="/owner">承認ページ</a>　<a href="/owner/history">編集履歴</a></footer>
 </body>
 </html>`;
 }
 
-function note(value: string | null): string {
+function note(value: string | null | undefined): string {
+  if (value === undefined) return '<p>UTF-8 で表示できません。</p>';
   if (value === null) return '<p>ファイルなし</p>';
   if (value === '') return '<p>空のファイル</p>';
   return `<pre><code dir="auto">${display(value, true)}</code></pre>`;
+}
+
+export function historyList(batches: Batch[]) {
+  const requests = Map.groupBy(batches, batch => batch.requestId);
+  if (!requests.size) return page('編集履歴', '<p>共有先に反映済みの編集バッチはありません。</p>');
+  return page('編集履歴', `<p>編集依頼ごとに、共有先に反映したバッチを新しい順に表示します。日時はバッチの作成時刻です。</p>
+    ${Array.from(requests, ([id, group]) => `<section>
+      <h2>依頼 <code>${display(id)}</code>（${group.length} 件）</h2>
+      ${group.map(batch => `<p><a href="/owner/history/${batch.commit}">${batch.source === 'muse' ? 'Muse' : 'ChatGPT'}
+        · ${display(batch.date)}<br><code>${batch.commit}</code></a></p>`).join('')}
+    </section>`).join('')}`);
+}
+
+export function historyDetail(batch: Batch, base: string, current: string, changes: {
+  path: string; before: string | null | undefined; after: string | null | undefined;
+  later?: { commit: string; text: string | null | undefined };
+}[]) {
+  return page('編集バッチの変更内容', `
+    <dl>
+      <dt>編集依頼 ID</dt><dd><code>${display(batch.requestId)}</code></dd>
+      <dt>編集バッチ ID（${batch.source === 'muse' ? 'Muse' : 'ChatGPT'}）</dt><dd><code>${batch.id}</code></dd>
+      <dt>変更前の commit</dt><dd><code>${base}</code></dd>
+      <dt>共有先に反映した commit</dt><dd><code>${batch.commit}</code></dd>
+      <dt>現在の共有先の commit</dt><dd><code>${current}</code></dd>
+    </dl>
+    ${changes.some(change => change.later) ? '<p class="warning">後続変更があります。変更前の内容に戻すと、その後の編集も失うおそれがあります。</p>' : ''}
+    ${changes.map(({ path, before, after, later }) => `<section>
+      <h2>${before === null ? '作成' : after === null ? '削除' : '変更'}　<code><bdi>${display(path)}</bdi></code></h2>
+      <div class="comparison">
+        <div><h3>変更前</h3>${note(before)}</div>
+        <div><h3>変更後（反映時）</h3>${note(after)}</div>
+      </div>
+      ${later ? `<h3>後続変更後の共有状態</h3><p>このパスの最終変更：<code>${later.commit}</code></p>
+        ${later.text === null ? '<p>現在、このパスに通常のノートはありません。</p>' : note(later.text)}`
+      : '<p>このパスに後続変更はありません。</p>'}
+    </section>`).join('')}`);
 }
 
 export function review(data: {
@@ -82,8 +121,8 @@ export function review(data: {
   const retry = data && !data.reasons.length;
   const details = !data ? '<p class="warning">許可リスト外のノートが含まれるため、この変更案は表示・承認できません。</p>' : `
 ${data.current !== data.base ? '<p class="warning">共有状態が変わったため、承認できません。AI に最新版をもとに案を作り直すよう依頼するか、取り消してください。</p>'
-  : retry ? '<p class="warning">通常編集の送信が完了していません。内容を確認して再送するか、取り消してください。</p>'
-  : data.reason === 'publication_unconfirmed' ? '<p class="warning">承認後の送信が完了していません。再送には再承認が必要です。</p>' : ''}
+      : retry ? '<p class="warning">通常編集の送信が完了していません。内容を確認して再送するか、取り消してください。</p>'
+        : data.reason === 'publication_unconfirmed' ? '<p class="warning">承認後の送信が完了していません。再送には再承認が必要です。</p>' : ''}
 <p>${data.source === 'muse' ? 'Muse' : 'ChatGPT'} の変更案です。まだ共有先には反映していません。</p>
 <details>
   <summary>基準版と変更案の commit</summary>
@@ -100,7 +139,7 @@ ${data.current !== data.base ? '<p class="warning">共有状態が変わった�
 </section>
 ${data.draft.length ? `<details><summary>最初の AI 案（比較用・送信対象外）</summary>
   ${data.draft.map(({ path, text, current }) => `<h3><bdi>${display(path)}</bdi></h3>${note(text)}
-    ${current === undefined ? '' : `<h3>現在の共有状態（今回の変更対象外）</h3>${current.text === undefined ? '<p>UTF-8 で表示できません。</p>' : note(current.text)}`}`).join('')}
+    ${current === undefined ? '' : `<h3>現在の共有状態（今回の変更対象外）</h3>${note(current.text)}`}`).join('')}
 </details>` : ''}
 <section aria-labelledby="changes">
   <h2 id="changes">変更内容（${data.changes.length} 件）</h2>
@@ -111,7 +150,7 @@ ${data.draft.length ? `<details><summary>最初の AI 案（比較用・送信�
       <div><h3>変更前（基準版）</h3>${note(before)}</div>
       <div><h3>変更後（未反映）</h3>${note(after)}</div>
     </div>
-    ${current === undefined ? '' : `<h3>現在の共有状態</h3>${current.text === undefined ? '<p>UTF-8 で表示できません。</p>' : note(current.text)}`}
+    ${current === undefined ? '' : `<h3>現在の共有状態</h3>${note(current.text)}`}
   </details>`).join('\n')}
 </section>`;
   return page('変更案の確認', `${details}

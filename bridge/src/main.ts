@@ -32,6 +32,11 @@ try {
   }
   const { BRIDGE_OWNER_ORIGIN: ownerOrigin, BRIDGE_GITHUB_CLIENT_ID: clientId,
     BRIDGE_GITHUB_CLIENT_SECRET: clientSecret, BRIDGE_OWNER_GITHUB_ID: userId } = process.env;
+  if (process.argv[2] === 'public-reader' &&
+      (!origin?.startsWith('https://') || !redirectUri?.startsWith('https://') ||
+       museWriteToken !== undefined || chatgptWrite === '1' || ownerOrigin !== undefined)) {
+    throw new Error('invalid public reader configuration');
+  }
   let owner;
   if ([ownerOrigin, clientId, clientSecret, userId].some(value => value !== undefined)) {
     if (!ownerOrigin || !clientId || !clientSecret || !userId) throw new Error('incomplete owner configuration');

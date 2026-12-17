@@ -1,0 +1,16 @@
+[Unit]
+Description=Public HTTPS tunnel for the Bridge reader
+PartOf=bridge-reader.target
+Wants=network-online.target
+After=network-online.target bridge-api.service
+
+[Service]
+User=bridge-tunnel
+UMask=0077
+EnvironmentFile=/etc/bridge/public.env
+ExecStartPre=/usr/bin/test -n ${BRIDGE_CHATGPT_ORIGIN}
+ExecStartPre=/usr/bin/test -n ${PORT}
+ExecStart=/usr/bin/env ngrok http --url=${BRIDGE_CHATGPT_ORIGIN} --inspect=false --request-header-remove=X-Forwarded-Host --request-header-remove=X-Forwarded-Proto --request-header-add=X-Forwarded-Proto:https http://127.0.0.1:${PORT}
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes

@@ -2,6 +2,8 @@
 
 Muse と ChatGPT から、GitHub の指定ブランチにある許可済みの Markdown ノートと添付ファイルを読み取る。PC から push した変更も次の読み取りに反映する。書き込みを許可した接続では、ノートの新規作成・追記・範囲置換をまとめて送信できる。
 
+KAGOYA VPS で架空 Vault を読み取る場合は、[起動・停止・復旧手順](docs/kagoya-reader.md)を参照する。
+
 ## ローカルで起動する
 
 Node.js 26 と Git が必要。`bridge/` で `npm ci` と `npm run build` を実行する。Bridge 専用の bare リポジトリを用意し、`origin` から指定ブランチを取得できるように設定する。

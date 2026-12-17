@@ -11,6 +11,27 @@ import { inflateSync } from 'node:zlib';
 import { createApp } from '../dist/app.js';
 
 const branch = 'vault-notes';
+
+test('Public reader rejects missing HTTPS or write credentials before listening, without logging keys', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'reader-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  execFileSync('git', ['init', '--quiet', '--bare', root]);
+  for (const override of [{ BRIDGE_CHATGPT_ORIGIN: 'http://127.0.0.1:8788' },
+    { BRIDGE_CHATGPT_WRITE: '1' }, { BRIDGE_MUSE_WRITE_TOKEN: 'c'.repeat(64) }]) {
+    const child = spawn(process.execPath, ['dist/main.js', 'public-reader'], {
+      timeout: 5000,
+      env: { PATH: process.env.PATH, BRIDGE_GIT_DIR: root, BRIDGE_BRANCH: branch,
+        BRIDGE_ALLOWED_NOTES: JSON.stringify([livePath]), BRIDGE_MUSE_TOKEN: museToken,
+        BRIDGE_CHATGPT_ORIGIN: 'https://reader.example', BRIDGE_CHATGPT_DATABASE: join(root, 'oauth.sqlite'),
+        BRIDGE_CHATGPT_CONNECTION_KEY: 'b'.repeat(64), BRIDGE_CHATGPT_REDIRECT_URI: 'https://client.example/callback',
+        ...override },
+    });
+    let output = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { output += data; });
+    assert.deepEqual(await once(child, 'close'), [1, null]);
+    assert.equal(output, 'Bridge の設定またはコマンド引数を確認してください。\n');
+  }
+});
 const museToken = 'local-acceptance-test-token-not-a-secret';
 const livePath = 'Notes/共有🚲.md';
 const largePath = 'Notes/Large.md';

@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { NoteSnapshot } from './git-notes.js';
 import { ownerAction, type ApprovalQueue } from './note-edits.js';
 import { ownerRouter, type OwnerConfig } from './owner-login.js';
-import { page, review } from './owner-view.js';
+import { historyList, historyDetail, page, review } from './owner-view.js';
 
 const decision = z.strictObject({ action: ownerAction, ticket: z.string() });
 
@@ -23,6 +23,36 @@ export function mountOwner(app: express.Express, config: OwnerConfig, edits: App
     res.set('Referrer-Policy', 'same-origin');
     next();
   }, router);
+
+  router.get('/history{/:commit}', async (req, res) => {
+    const shared = await snapshot();
+    const batches = await edits.history(shared.commit);
+    if (!req.params.commit) return res.send(historyList(batches));
+    // Never use a client-supplied revision to open arbitrary local Git objects.
+    const selected = batches.find(batch => batch.commit === req.params.commit);
+    if (!selected) return res.sendStatus(404);
+    const batch = await edits.batch(selected, shared.commit, batches);
+    if (!batch) return res.status(403).send(page('編集履歴を表示できません',
+      '<p>現在の許可リストに含まれないノートがあります。</p>'));
+    const before = await snapshot(selected.base);
+    const after = await snapshot(selected.commit);
+    const originals = await before.entries(batch.paths);
+    const published = await after.entries(batch.paths);
+    const current = await shared.entries(Array.from(batch.later.values(), change => change.path));
+    const changes = [];
+    for (const path of batch.paths) {
+      const later = batch.later.get(path);
+      const from = selected.merges.find(merge => merge.path === path)?.from;
+      const unchanged = from !== undefined && originals.get(path) === published.get(path);
+      changes.push({
+        path, from, unchanged,
+        before: unchanged ? undefined : await contents(before, originals.get(path)),
+        after: await contents(after, published.get(path)),
+        later: later ? { ...later, text: await contents(shared, current.get(later.path)) } : undefined,
+      });
+    }
+    return res.send(historyDetail(selected, shared.commit, changes));
+  });
 
   const key = randomBytes(32);
   const sign = (session: string, payload: string) => createHmac('sha256', key).update(session).update(payload).digest('base64url');

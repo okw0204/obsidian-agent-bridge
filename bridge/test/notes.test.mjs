@@ -298,10 +298,10 @@ exec "${gitPath}" "$@"
       });
       return { status: response.status, body: await response.json() };
     },
-    async edit(commit, operations, token = museWriteToken, resolve) {
+    async edit(commit, operations, token = museWriteToken, resolve, requestId) {
       const response = await fetch(`${baseUrl}/api/notes/edit`, {
         method: 'POST', headers: { connection: 'close', authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ commit, operations, resolve }),
+        body: JSON.stringify({ commit, operations, resolve, requestId }),
       });
       return { status: response.status, body: await response.json() };
     },
@@ -463,7 +463,7 @@ test('Muse publishes an isolated batch and rejects stale, excluded and read-only
   });
   assert.deepEqual(actual, Buffer.concat([Buffer.from('---\r\nstatus: 新規'), huge.subarray(17)]));
   assert.equal((await edit(commit, [{ op: 'replace', path: livePath, start: 3, end: 3, text: 'no' }])).status, 416);
-  assert.deepEqual(await edit(commit, [{ op: 'replace', path: livePath, start: 0, end: Buffer.byteLength(`${initialText}追記\n`), text: '---\nstatus: test\n---\n' }]),
+  assert.partialDeepStrictEqual(await edit(commit, [{ op: 'replace', path: livePath, start: 0, end: Buffer.byteLength(`${initialText}追記\n`), text: '---\nstatus: test\n---\n' }]),
     { status: 409, body: { error: 'approval_required' } });
   assert.equal(remoteHead(), commit);
 });
@@ -472,7 +472,7 @@ test('Approval recognizes body text after an empty Properties block', async t =>
   const { edit, publish, remoteHead } = await fixture(t, false, [], undefined, true);
   const text = '---\r\n---\r\n本文\r\n---\r\n';
   const commit = await publish(livePath, text);
-  assert.deepEqual(await edit(commit, [{ op: 'replace', path: livePath, start: 10, end: Buffer.byteLength(text), text: '' }]),
+  assert.partialDeepStrictEqual(await edit(commit, [{ op: 'replace', path: livePath, start: 10, end: Buffer.byteLength(text), text: '' }]),
     { status: 409, body: { error: 'approval_required' } });
   assert.equal(remoteHead(), commit);
 });
@@ -496,9 +496,11 @@ tree=$(git rev-parse "$old^{tree}") || exit 1
 next=$(git -c user.name=PC -c user.email=pc@example.invalid commit-tree "$tree" -p "$new" -m "PC follow-up") || exit 1
 git update-ref "$ref" "$next" "$new"`);
   const result = await edit(initialCommit, [{ op: 'append', path: livePath, text: 'AI update\n' }]);
-  assert.deepEqual(result, { status: 200, body: {
-    commit: remoteGit('rev-parse', `${remoteHead()}^`), paths: [livePath], source: 'muse', superseded: true,
-  } });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.commit, remoteGit('rev-parse', `${remoteHead()}^`));
+  assert.equal(result.body.superseded, true);
+  assert.deepEqual(result.body.paths, [livePath]);
+  assert.equal(result.body.source, 'muse');
   assert.equal(remoteGit('show', `${result.body.commit}:${livePath}`), `${initialText}AI update`);
   assert.equal((await getNote(livePath)).body.text, initialText);
 });
@@ -516,7 +518,7 @@ test('Approval counts changed notes instead of operations', async t => {
   assert.equal((await getNote(paths[0])).body.text, '# new\nmore\n');
   assert.equal((await getNote(paths[9])).status, 404);
   const ten = [...paths.slice(0, 9).map(path => ({ op: 'append', path, text: 'more' })), create[9]];
-  assert.deepEqual(await edit(nine.body.commit, ten), { status: 409, body: { error: 'approval_required' } });
+  assert.partialDeepStrictEqual(await edit(nine.body.commit, ten), { status: 409, body: { error: 'approval_required' } });
   assert.equal(remoteHead(), nine.body.commit);
 });
 
@@ -580,6 +582,7 @@ async function ownerLogin(t, baseUrl) {
   assert.equal(response.status, 303);
   const cookie = cookies(response);
   return {
+    history: (commit = '') => request(`/owner/history${commit ? `/${commit}` : ''}`, cookie),
     async open() {
       const page = await request('/owner', cookie);
       const html = await page.text();
@@ -592,6 +595,158 @@ async function ownerLogin(t, baseUrl) {
     },
   };
 }
+
+test('The owner can trace one request across batches without confusing later edits with the published changes', async t => {
+  const { edit, initialCommit, baseUrl, publish, restart, remoteHead } = await fixture(t, false, [], undefined, true);
+  const first = await edit(initialCommit, [{ op: 'append', path: livePath, text: '<first>\n' }]);
+  const { requestId, commit } = first.body;
+  assert.match(requestId, /^[a-f0-9]{64}$/);
+  const other = await edit(commit, [{ op: 'append', path: relatedPath, text: 'separate request' }]);
+  const second = await edit(other.body.commit, [
+    { op: 'append', path: livePath, text: 'second\n' },
+    { op: 'append', path: relatedPath, text: '' },
+  ], undefined, undefined, requestId);
+  assert.equal(second.body.requestId, requestId);
+  const pc = await publish(livePath, 'PC update', true);
+  await restart();
+  assert.equal((await fetch(`${baseUrl}/owner/history`, { headers: { authorization: `Bearer ${museWriteToken}` } })).status, 401);
+  const { history, open } = await ownerLogin(t, baseUrl);
+  assert.match((await open()).html, /href="\/owner\/history"/);
+  const list = await (await history()).text();
+  const group = list.split('<section>').find(section => section.includes(requestId)).split('</section>')[0];
+  assert.ok(group.includes(`/owner/history/${commit}`));
+  assert.ok(group.includes(`/owner/history/${second.body.commit}`));
+  assert.ok(!group.includes(other.body.commit));
+  const original = await (await history(commit)).text();
+  assert.ok(original.includes(initialCommit) && original.includes(commit));
+  assert.match(original, /共有ノート\n<\/code>[\s\S]*共有ノート\n&lt;first&gt;\n<\/code>/);
+  assert.match(original, /後続変更[\s\S]*PC update/);
+  assert.ok(original.includes(pc));
+  assert.doesNotMatch(original, /second|<first>|<form/);
+  const updated = await (await history(second.body.commit)).text();
+  assert.match(updated, /&lt;first&gt;\n<\/code>[\s\S]*&lt;first&gt;\nsecond\n<\/code>/);
+  assert.doesNotMatch(updated, /separate request/);
+  assert.equal((await history(pc)).status, 404);
+  assert.equal(remoteHead(), pc);
+});
+
+test('The owner can inspect pre-request-ID Bridge edits with plain messages and UUID batch IDs', async t => {
+  const { initialCommit, baseUrl, publish, remoteGit, edit } = await fixture(t, false, [], undefined, true);
+  const firstTree = await publish(livePath, '旧版の通常編集');
+  const secondTree = await publish(livePath, '旧版の承認済み編集');
+  const legacy = (tree, parent, message) => remoteGit('-c', 'user.name=Obsidian Bridge',
+    '-c', 'user.email=bridge@users.noreply.github.com', 'commit-tree', `${tree}^{tree}`, '-p', parent, '-m', message);
+  const first = legacy(firstTree, initialCommit, 'Publish note edit (chatgpt)');
+  const id = 'f4263b3f-8c4d-488b-a431-d32f60e96d20';
+  const second = legacy(secondTree, first, JSON.stringify({ source: 'muse', branch, reasons: [], merges: [], id }));
+  remoteGit('update-ref', `refs/heads/${branch}`, second, secondTree);
+  const next = await edit(second, [{ op: 'append', path: livePath, text: '別依頼' }], undefined, undefined, first);
+  assert.equal(next.status, 200);
+  const { history } = await ownerLogin(t, baseUrl);
+  const list = await (await history()).text();
+  const group = list.split('<section>').find(section => section.includes(`/owner/history/${first}`));
+  assert.ok(!group.includes(next.body.commit) && !group.includes(`/owner/history/${second}`));
+  assert.ok(list.includes(`/owner/history/${first}`) && list.includes(`/owner/history/${second}`));
+  assert.match(await (await history(first)).text(), /ChatGPT[\s\S]*共有ノート[\s\S]*旧版の通常編集/);
+  const html = await (await history(second)).text();
+  assert.ok(html.includes(id));
+  assert.match(html, /旧版の通常編集[\s\S]*旧版の承認済み編集/);
+});
+
+test('History follows moves after restart without substituting a new note at the old path', async t => {
+  const destination = 'Archive/移動先.md';
+  const { edit, enableMoves, initialCommit, baseUrl, restart, publish } =
+    await fixture(t, false, [destination], undefined, true);
+  await enableMoves();
+  const first = await edit(initialCommit, [{ op: 'append', path: livePath, text: '最初の追記' }]);
+  const moved = await edit(first.body.commit, [{ op: 'move', path: livePath, to: missingPath }]);
+  assert.equal(moved.status, 200);
+  const renamed = await edit(moved.body.commit, [{ op: 'move', path: missingPath, to: destination }]);
+  assert.equal(renamed.status, 200);
+  const last = await publish(destination, '移動後の PC 編集', true);
+  await publish(livePath, '別のノート');
+  await restart();
+  const owner = await ownerLogin(t, baseUrl);
+  const html = await (await owner.history(first.body.commit)).text();
+  assert.match(html, /最初の追記[\s\S]*移動先\.md[\s\S]*移動後の PC 編集/);
+  assert.ok(html.includes(`最終変更：<code>${last}</code>`));
+  assert.doesNotMatch(html, /別のノート/);
+  await restart([destination]);
+  const restricted = await (await ownerLogin(t, baseUrl)).history(first.body.commit);
+  assert.equal(restricted.status, 403);
+  assert.doesNotMatch(await restricted.text(), /移動先\.md|移動後の PC 編集/);
+});
+
+test('History makes a final newline visible when it is the only change', async t => {
+  const { edit, publish, baseUrl } = await fixture(t, false, [], undefined, true);
+  const before = await publish(livePath, '末尾');
+  const { body } = await edit(before, [{ op: 'append', path: livePath, text: '\n' }]);
+  const { history } = await ownerLogin(t, baseUrl);
+  const html = await (await history(body.commit)).text();
+  assert.match(html, /変更前<\/h3>[\s\S]*末尾に改行なし[\s\S]*変更後（反映時）[\s\S]*末尾\n/);
+  assert.equal(html.match(/末尾に改行なし/g).length, 1);
+  const cr = await publish(livePath, '末尾\r', true);
+  const changed = await edit(cr, [{ op: 'append', path: livePath, text: '\n' }]);
+  const crlf = await (await history(changed.body.commit)).text();
+  assert.match(crlf, /末尾の改行：CR<\/small>[\s\S]*末尾の改行：CRLF<\/small>/);
+});
+
+test('A merge restoring the published text still counts as a later change', async t => {
+  const { initialCommit, baseUrl, edit, publish, remoteGit, remoteHead } = await fixture(t, false, [], undefined, true);
+  const { commit } = (await edit(initialCommit, [{ op: 'append', path: livePath, text: 'AI' }])).body;
+  const pc = await publish(livePath, 'PC', true);
+  const make = (...args) => remoteGit('-c', 'user.name=PC', '-c', 'user.email=pc@example.invalid',
+    'commit-tree', `${commit}^{tree}`, ...args, '-m', 'PC');
+  const side = make('-p', commit);
+  const merge = make('-p', pc, '-p', side);
+  remoteGit('update-ref', `refs/heads/${branch}`, merge, pc);
+  const html = await (await (await ownerLogin(t, baseUrl)).history(commit)).text();
+  assert.match(html, /後続変更があります/);
+  assert.ok(html.includes(`最終変更：<code>${remoteHead()}</code>`));
+});
+
+test('Muse can continue a request even when the owner approves before the first proposal lookup', async t => {
+  const { initialCommit, baseUrl, edit, remoteHead } = await fixture(t, false, [], undefined, true);
+  const result = await edit(initialCommit, [{ op: 'delete', path: relatedPath }]);
+  assert.equal(result.status, 409);
+  assert.equal(result.body.error, 'approval_required');
+  const { requestId } = result.body;
+  assert.match(requestId, /^[a-f0-9]{64}$/);
+  const owner = await ownerLogin(t, baseUrl);
+  assert.equal((await owner.decide((await owner.open()).ticket, 'approve')).status, 200);
+  const first = remoteHead();
+  const other = await edit(first, [{ op: 'create', path: missingPath, text: '別の依頼' }]);
+  const next = await edit(other.body.commit, [{ op: 'append', path: livePath, text: '続き' }], undefined, undefined, requestId);
+  assert.equal(next.status, 200);
+  const list = await (await owner.history()).text();
+  const group = list.split('<section>').find(section => section.includes(requestId)).split('</section>')[0];
+  assert.ok(group.includes(first) && group.includes(next.body.commit) && !group.includes(other.body.commit));
+});
+
+test('History excludes unpublished drafts and protects notes removed from the allowlist', async t => {
+  const { initialCommit, baseUrl, edit, get, restart, publish, remoteHead } = await fixture(t, false, [], undefined, true);
+  const created = await edit(initialCommit, [{ op: 'create', path: missingPath, text: 'created' }]);
+  const { commit, requestId } = created.body;
+  const deletion = await edit(commit, [{ op: 'delete', path: missingPath }], undefined, undefined, requestId);
+  assert.equal(deletion.body.error, 'approval_required');
+  assert.equal(deletion.body.requestId, requestId);
+  const pending = (await get('/api/proposal')).body;
+  assert.equal(pending.requestId, requestId);
+  const owner = await ownerLogin(t, baseUrl);
+  assert.equal((await owner.history(pending.candidate)).status, 404);
+  assert.match(await (await owner.history(commit)).text(), /ファイルなし[\s\S]*created[\s\S]*後続変更はありません/);
+  assert.equal((await owner.decide((await owner.open()).ticket, 'approve')).status, 200);
+  const deleted = remoteHead();
+  await publish(missingPath, 'restored', true);
+  const removed = await publish(missingPath, undefined);
+  const html = await (await owner.history(deleted)).text();
+  assert.match(html, /created[\s\S]*ファイルなし[\s\S]*後続変更後/);
+  assert.ok(html.includes(removed));
+  await restart([missingPath]);
+  const restricted = await (await ownerLogin(t, baseUrl)).history(deleted);
+  assert.equal(restricted.status, 403);
+  assert.doesNotMatch(await restricted.text(), /Missing\.md|created/);
+});
 
 test('Only the logged-in owner can send the exact proposal shown, once', async t => {
   const { edit, get, getNote, baseUrl, initialCommit, remoteHead, remoteGit } = await fixture(t, false, [], undefined, true);
@@ -668,6 +823,7 @@ test('A conflict resolution needs fresh approval even after an unrelated update 
   assert.equal((await edit(pc, ops, undefined, old.candidate)).body.error, 'approval_required');
   const resolved = await proposal();
   assert.equal(resolved.base, pc);
+  assert.equal(resolved.requestId, old.requestId);
   assert.deepEqual(resolved.reasons, ['競合の解消']);
   assert.equal((await edit(pc, ops, undefined, old.candidate)).body.error, 'proposal_changed');
   assert.equal((await getNote(livePath)).body.text, 'PC\n');
@@ -766,13 +922,18 @@ for (const byte of [0xff, 0xe5]) {
   });
 }
 
-test('Retry reports a later update to a merge destination even when only the source was removed', async t => {
+test('History and retry report a later update to a merge destination even when only the source was removed', async t => {
   const { edit, publish, initialCommit, remoteHead, retry, baseUrl } = await fixture(t, false, [], undefined, true);
   await edit(initialCommit, [{ op: 'merge', path: livePath, from: relatedPath, text: initialText }]);
-  const { open, decide } = await ownerLogin(t, baseUrl);
+  const { open, decide, history } = await ownerLogin(t, baseUrl);
   assert.equal((await decide((await open()).ticket, 'approve')).status, 200);
   const candidate = remoteHead();
-  const next = await publish(livePath, 'PC', true);
+  const next = await publish(livePath, '統合後の PC 編集', true);
+  const html = await (await history(candidate)).text();
+  assert.match(html, /削除[\s\S]*関連 ノート\.md[\s\S]*ファイルなし/);
+  assert.match(html, /統合先（本文の変更なし）[\s\S]*共有🚲\.md[\s\S]*統合元：[\s\S]*関連 ノート\.md[\s\S]*統合後の PC 編集/);
+  assert.ok(html.includes(`最終変更：<code>${next}</code>`));
+  assert.equal(html.match(/変更前<\/h3>/g).length, 1);
   assert.equal((await retry(candidate)).body.superseded, true);
   assert.equal(remoteHead(), next);
 });
@@ -830,7 +991,10 @@ test('A lost response followed by another commit never replays the append', asyn
   await postReceive('exit 0');
   const next = await publish(relatedPath, 'PC', true);
   await restart();
-  assert.deepEqual((await retry(candidate)).body, { status: 'published', commit: candidate });
+  const receipt = (await retry(candidate)).body;
+  assert.equal(receipt.status, 'published');
+  assert.equal(receipt.commit, candidate);
+  assert.match(receipt.requestId, /^[a-f0-9]{64}$/);
   assert.equal(remoteHead(), next);
   assert.equal((await getNote(livePath)).body.text, initialText + 'AI');
 });
@@ -872,14 +1036,14 @@ test('Restoring a temporarily omitted path cannot bypass a PC conflict', async t
 
 test('An automatic resubmission is recognized after losing the confirmation fetch', async t => {
   const { edit, publish, get, initialCommit, remoteHead, postReceive, reconnectRemote } = await fixture(t, false, [], undefined, true);
-  await edit(initialCommit, [{ op: 'delete', path: livePath }]);
+  const { body: { requestId } } = await edit(initialCommit, [{ op: 'delete', path: livePath }]);
   const { candidate } = (await get('/api/proposal')).body;
   const pc = await publish(relatedPath, 'PC');
   await postReceive('mv "$PWD" "$(dirname "$PWD")/disconnected.git"');
   assert.equal((await edit(pc, [{ op: 'append', path: livePath, text: 'AI' }], undefined, candidate)).status, 503);
   await reconnectRemote();
   assert.notEqual(remoteHead(), pc);
-  assert.deepEqual((await get('/api/proposal')).body, { status: 'published', candidate: remoteHead() });
+  assert.deepEqual((await get('/api/proposal')).body, { status: 'published', candidate: remoteHead(), requestId });
 });
 
 test('The owner can identify a merge destination even when only its source changes', async t => {
@@ -1336,13 +1500,19 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
   assert.equal(refreshed.status, 200, await refreshed.clone().text());
   const next = await refreshed.json();
   const beforeEdit = remoteHead();
-  const args = { commit: beforeEdit, operations: [
-    { op: 'append', path: livePath, text: '\r\nOAuth 追記\\\r\n' },
-    { op: 'replace', path: largePath, start: 5, end: 17, text: 'status: OAuth' },
-  ] };
+  const args = {
+    commit: beforeEdit, requestId: 'oauth-edit', operations: [
+      { op: 'append', path: livePath, text: '\r\nOAuth 追記\\\r\n' },
+      { op: 'replace', path: largePath, start: 5, end: 17, text: 'status: OAuth' },
+    ]
+  };
   if (write) {
     const edited = await tool(next.access_token, 'edit_notes', args);
-    assert.deepEqual(edited, { isError: false, body: { commit: remoteHead(), paths: [largePath, livePath], source: 'chatgpt' } });
+    assert.deepEqual(edited, {
+      isError: false, body: {
+        commit: remoteHead(), paths: [largePath, livePath], source: 'chatgpt', requestId: 'oauth-edit',
+      }
+    });
     assert.notEqual(remoteHead(), beforeEdit);
     const note = await result(next.access_token, livePath);
     assert.deepEqual(note, (await getNote(livePath)).body);
@@ -1358,10 +1528,15 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
     assert.equal(moved.isError, false, JSON.stringify(moved.body));
     assert.equal((await result(next.access_token, missingPath)).text, relatedText);
     const deletion = { commit: remoteHead(), operations: [{ op: 'delete', path: livePath }] };
-    assert.equal((await tool(next.access_token, 'edit_notes', deletion)).body.error, 'approval_required');
+    const approval = await tool(next.access_token, 'edit_notes', deletion);
+    assert.equal(approval.body.error, 'approval_required');
+    assert.match(approval.body.requestId, /^[a-f0-9]{64}$/);
     const pending = (await tool(next.access_token, 'read_proposal', {})).body;
     assert.equal(pending.source, 'chatgpt');
-    assert.equal((await tool(next.access_token, 'retry_proposal', { retry: pending.candidate })).body.error, 'approval_required');
+    assert.equal(pending.requestId, approval.body.requestId);
+    const retry = await tool(next.access_token, 'retry_proposal', { retry: pending.candidate });
+    assert.equal(retry.body.error, 'approval_required');
+    assert.equal(retry.body.requestId, pending.requestId);
     assert.equal((await tool(next.access_token, 'read_proposal', { candidate: pending.candidate, path: livePath })).body.deleted, true);
     assert.deepEqual(await result(next.access_token, livePath), { ...note, commit: deletion.commit });
     assert.equal(remoteHead(), deletion.commit);
@@ -1369,6 +1544,7 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
     const resolution = await tool(next.access_token, 'edit_notes', { commit: pc, resolve: pending.candidate,
       operations: [{ op: 'append', path: livePath, text: 'AI\n' }] });
     assert.equal(resolution.body.error, 'approval_required');
+    assert.equal(resolution.body.requestId, pending.requestId);
     assert.equal(remoteHead(), pc);
     const { open, decide } = await ownerLogin(t, baseUrl);
     assert.equal((await decide((await open()).ticket, 'cancel')).status, 200);

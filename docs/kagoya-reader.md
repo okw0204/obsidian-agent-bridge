@@ -18,7 +18,6 @@
 
 ```ini
 BRIDGE_CHATGPT_ORIGIN=https://reader.example
-PORT=8788
 ```
 
 `reader.env`（API 専用）：
@@ -33,7 +32,7 @@ BRIDGE_CHATGPT_CONNECTION_KEY=<Museとは別のランダムな64桁の16進数>
 BRIDGE_CHATGPT_REDIRECT_URI=<ChatGPTが指定するHTTPSコールバックURL>
 ```
 
-公開 URL とポートは `reader.env` に重複させない。書き込みキー、本人用ページの設定は入れない。鍵の生成方法は [README](../README.md) を参照する。
+公開 URL は `reader.env` に重複させない。書き込みキー、本人用ページの設定は入れない。鍵の生成方法は [README](../README.md) を参照する。
 
 リポジトリのルートで次を実行する。
 
@@ -44,7 +43,7 @@ sudo systemctl start bridge-api bridge-desktop
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8788/api/note
 ```
 
-ポートを変更した場合は読み替える。未認証の応答が `401` で、Obsidian の renderer が非 root で起動し、`/proc/<rendererのPID>/status` で `Seccomp: 2` を確認できるまで公開しない。
+`bridge-api.socket` が `127.0.0.1:8788` を確保できない場合はトンネルも起動しない。API の再起動中も systemd がポートを保持する。未認証の応答が `401` で、Obsidian の renderer が非 root で起動し、`/proc/<rendererのPID>/status` で `Seccomp: 2` を確認できるまで公開しない。
 
 ## 公開許可後の起動と停止
 
@@ -55,7 +54,7 @@ systemctl show bridge-api bridge-desktop bridge-tunnel -p Id -p ActiveState -p R
 
 3 件とも `active` か確認する。target の状態だけでは接続成功と判断できない。通常の OS 再起動時も自動起動する。設定変更後は `sudo systemctl restart bridge-reader.target` で読み直す。
 
-全停止して次回起動も止めるには `sudo systemctl disable --now bridge-reader.target` を実行する。準備中など target が未起動なら `sudo systemctl stop bridge-tunnel bridge-api bridge-desktop` も実行する。全件が `inactive`、`Result=success` になり、公開 URL から取得できなくなったことを確認する。再開には上記の `enable --now` を使う。
+全停止して次回起動も止めるには `sudo systemctl disable --now bridge-reader.target` を実行する。準備中など target が未起動なら `sudo systemctl stop bridge-tunnel bridge-api.socket bridge-api.service bridge-desktop` も実行する。各サービスが `inactive`、`Result=success` になり、`systemctl is-active bridge-api.socket` も `inactive` で、公開 URL から取得できなくなったことを確認する。再開には上記の `enable --now` を使う。
 
 ## 障害から復旧する
 
@@ -65,4 +64,6 @@ systemctl show bridge-api bridge-desktop bridge-tunnel -p Id -p ActiveState -p R
 
 公開と再起動の許可を得て、架空ノート 1 件の内容を既定ブランチと対象ブランチで変えておく。スマホの ChatGPT に固定 URL の `/mcp`、Muse に同じ URL の REST API と専用 Bearer キーを設定する。両方から対象ノートの本文と commit を取得し、対象ブランチと照合する。未認証では `401`、編集は拒否されることも確認する。
 
-トンネルのプロセスを `sudo systemctl kill -s SIGKILL bridge-tunnel` で異常終了させ、自動復旧と再取得を確認する。その後、通常の OS 再起動を行い、再登録せず両 AI から読み取れることを確認する。小さな架空ノート 1 件を起動直後と 2 時間 10 分後に読み、途中の再起動回数も照合する。最後に全停止し、正常停止と異常終了の記録を比較する。
+トンネルを `sudo systemctl kill -s SIGKILL bridge-tunnel` で異常終了させ、自動復旧と再取得を確認する。OS を再起動する前に `sudo journalctl -b -u bridge-tunnel` で終了シグナルと再起動の時刻を控える。
+
+通常の OS 再起動を行い、再登録せず両 AI から読み取れることを確認する。小さな架空ノート 1 件を起動直後と 2 時間 10 分後に読み、途中の再起動回数も照合する。最後に全停止し、正常停止の記録と再起動前の控えを比較する。

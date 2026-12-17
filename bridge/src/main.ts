@@ -32,9 +32,11 @@ try {
   }
   const { BRIDGE_OWNER_ORIGIN: ownerOrigin, BRIDGE_GITHUB_CLIENT_ID: clientId,
     BRIDGE_GITHUB_CLIENT_SECRET: clientSecret, BRIDGE_OWNER_GITHUB_ID: userId } = process.env;
-  if (process.argv[2] === 'public-reader' &&
+  const publicReader = process.argv[2] === 'public-reader';
+  const writeEnabled = chatgptWrite === '1';
+  if (publicReader &&
       (!origin?.startsWith('https://') || !redirectUri?.startsWith('https://') ||
-       museWriteToken !== undefined || chatgptWrite === '1' || ownerOrigin !== undefined)) {
+       museWriteToken !== undefined || writeEnabled || ownerOrigin !== undefined)) {
     throw new Error('invalid public reader configuration');
   }
   let owner;
@@ -44,8 +46,10 @@ try {
   }
   const app = createApp({ repo, branch, allowedPaths: JSON.parse(notes), owner,
     moveVault: process.env.BRIDGE_MOVE_VAULT,
-    allowedAttachments: JSON.parse(attachments), museToken, museWriteToken, chatgpt, chatgptWrite: chatgptWrite === '1' });
-  app.listen(port, '127.0.0.1', (error?: Error) => {
+    allowedAttachments: JSON.parse(attachments), museToken, museWriteToken, chatgpt, chatgptWrite: writeEnabled });
+  // systemd keeps bridge-api.socket open while the reader restarts.
+  const listener = publicReader ? { fd: 3 } : { port, host: '127.0.0.1' };
+  app.listen(listener, (error?: Error) => {
     if (error) { process.stderr.write('HTTP サーバーを開始できませんでした。\n'); process.exitCode = 1; }
   });
   }

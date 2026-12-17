@@ -1,6 +1,7 @@
 [Unit]
 Description=Read-only Muse and ChatGPT Bridge
 PartOf=bridge-reader.target
+Requires=bridge-api.socket
 
 [Service]
 User=bridge-api

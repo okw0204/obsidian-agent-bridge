@@ -40,10 +40,10 @@ BRIDGE_CHATGPT_REDIRECT_URI=<ChatGPTが指定するHTTPSコールバックURL>
 sudo install -m 644 deploy/bridge-* /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl start bridge-api bridge-desktop
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8788/api/note
+curl --max-time 15 -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8788/api/note
 ```
 
-`bridge-api.socket` が `127.0.0.1:8788` を確保できない場合はトンネルも起動しない。API の再起動中も systemd がポートを保持する。未認証の応答が `401` で、Obsidian の renderer が非 root で起動し、`/proc/<rendererのPID>/status` で `Seccomp: 2` を確認できるまで公開しない。
+`bridge-api.socket` が `127.0.0.1:8788` を確保できない場合はトンネルも起動しない。API の再起動中も systemd がポートを保持する。タイムアウトするか未認証の応答が `401` 以外なら、公開せずに `sudo journalctl -b -u bridge-api` で原因を調べる。Obsidian の renderer が非 root で起動し、`/proc/<rendererのPID>/status` で `Seccomp: 2` を確認できるまで公開しない。
 
 ## 公開許可後の起動と停止
 
@@ -62,7 +62,9 @@ systemctl show bridge-api bridge-desktop bridge-tunnel -p Id -p ActiveState -p R
 
 ## スマホでの受け入れ確認
 
-公開と再起動の許可を得て、架空ノート 1 件の内容を既定ブランチと対象ブランチで変えておく。スマホの ChatGPT に固定 URL の `/mcp`、Muse に同じ URL の REST API と専用 Bearer キーを設定する。両方から対象ノートの本文と commit を取得し、対象ブランチと照合する。未認証では `401`、編集は拒否されることも確認する。
+公開と再起動の許可を得て、架空ノート 1 件の内容を既定ブランチと対象ブランチで変えておく。初回登録と再登録は Web 版の ChatGPT で固定 URL の `/mcp` を指定し、接続用キーを入力して OAuth の読み取り権限を承認する。Muse には同じ URL の REST API と専用 Bearer キーを設定する。
+
+スマホの ChatGPT と Muse から対象ノートの本文と commit を取得し、対象ブランチと照合する。未認証では `401`、編集は拒否されることも確認する。
 
 トンネルを `sudo systemctl kill -s SIGKILL bridge-tunnel` で異常終了させ、自動復旧と再取得を確認する。OS を再起動する前に `sudo journalctl -b -u bridge-tunnel` で終了シグナルと再起動の時刻を控える。
 

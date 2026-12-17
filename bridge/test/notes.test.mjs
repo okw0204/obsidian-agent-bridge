@@ -463,7 +463,7 @@ test('Muse publishes an isolated batch and rejects stale, excluded and read-only
   });
   assert.deepEqual(actual, Buffer.concat([Buffer.from('---\r\nstatus: 新規'), huge.subarray(17)]));
   assert.equal((await edit(commit, [{ op: 'replace', path: livePath, start: 3, end: 3, text: 'no' }])).status, 416);
-  assert.deepEqual(await edit(commit, [{ op: 'replace', path: livePath, start: 0, end: Buffer.byteLength(`${initialText}追記\n`), text: '---\nstatus: test\n---\n' }]),
+  assert.partialDeepStrictEqual(await edit(commit, [{ op: 'replace', path: livePath, start: 0, end: Buffer.byteLength(`${initialText}追記\n`), text: '---\nstatus: test\n---\n' }]),
     { status: 409, body: { error: 'approval_required' } });
   assert.equal(remoteHead(), commit);
 });
@@ -472,7 +472,7 @@ test('Approval recognizes body text after an empty Properties block', async t =>
   const { edit, publish, remoteHead } = await fixture(t, false, [], undefined, true);
   const text = '---\r\n---\r\n本文\r\n---\r\n';
   const commit = await publish(livePath, text);
-  assert.deepEqual(await edit(commit, [{ op: 'replace', path: livePath, start: 10, end: Buffer.byteLength(text), text: '' }]),
+  assert.partialDeepStrictEqual(await edit(commit, [{ op: 'replace', path: livePath, start: 10, end: Buffer.byteLength(text), text: '' }]),
     { status: 409, body: { error: 'approval_required' } });
   assert.equal(remoteHead(), commit);
 });
@@ -518,7 +518,7 @@ test('Approval counts changed notes instead of operations', async t => {
   assert.equal((await getNote(paths[0])).body.text, '# new\nmore\n');
   assert.equal((await getNote(paths[9])).status, 404);
   const ten = [...paths.slice(0, 9).map(path => ({ op: 'append', path, text: 'more' })), create[9]];
-  assert.deepEqual(await edit(nine.body.commit, ten), { status: 409, body: { error: 'approval_required' } });
+  assert.partialDeepStrictEqual(await edit(nine.body.commit, ten), { status: 409, body: { error: 'approval_required' } });
   assert.equal(remoteHead(), nine.body.commit);
 });
 
@@ -630,6 +630,30 @@ test('The owner can trace one request across batches without confusing later edi
   assert.equal(remoteHead(), pc);
 });
 
+test('History follows moves after restart without substituting a new note at the old path', async t => {
+  const destination = 'Archive/移動先.md';
+  const { edit, enableMoves, initialCommit, baseUrl, restart, publish } =
+    await fixture(t, false, [destination], undefined, true);
+  await enableMoves();
+  const first = await edit(initialCommit, [{ op: 'append', path: livePath, text: '最初の追記' }]);
+  const moved = await edit(first.body.commit, [{ op: 'move', path: livePath, to: missingPath }]);
+  assert.equal(moved.status, 200);
+  const renamed = await edit(moved.body.commit, [{ op: 'move', path: missingPath, to: destination }]);
+  assert.equal(renamed.status, 200);
+  const last = await publish(destination, '移動後の PC 編集', true);
+  await publish(livePath, '別のノート');
+  await restart();
+  const owner = await ownerLogin(t, baseUrl);
+  const html = await (await owner.history(first.body.commit)).text();
+  assert.match(html, /最初の追記[\s\S]*移動先\.md[\s\S]*移動後の PC 編集/);
+  assert.ok(html.includes(`最終変更：<code>${last}</code>`));
+  assert.doesNotMatch(html, /別のノート/);
+  await restart([destination]);
+  const restricted = await (await ownerLogin(t, baseUrl)).history(first.body.commit);
+  assert.equal(restricted.status, 403);
+  assert.doesNotMatch(await restricted.text(), /移動先\.md|移動後の PC 編集/);
+});
+
 test('A merge restoring the published text still counts as a later change', async t => {
   const { initialCommit, baseUrl, edit, publish, remoteGit, remoteHead } = await fixture(t, false, [], undefined, true);
   const { commit } = (await edit(initialCommit, [{ op: 'append', path: livePath, text: 'AI' }])).body;
@@ -644,12 +668,31 @@ test('A merge restoring the published text still counts as a later change', asyn
   assert.ok(html.includes(`最終変更：<code>${remoteHead()}</code>`));
 });
 
+test('Muse can continue a request even when the owner approves before the first proposal lookup', async t => {
+  const { initialCommit, baseUrl, edit, remoteHead } = await fixture(t, false, [], undefined, true);
+  const result = await edit(initialCommit, [{ op: 'delete', path: relatedPath }]);
+  assert.equal(result.status, 409);
+  assert.equal(result.body.error, 'approval_required');
+  const { requestId } = result.body;
+  assert.match(requestId, /^[a-f0-9]{64}$/);
+  const owner = await ownerLogin(t, baseUrl);
+  assert.equal((await owner.decide((await owner.open()).ticket, 'approve')).status, 200);
+  const first = remoteHead();
+  const other = await edit(first, [{ op: 'create', path: missingPath, text: '別の依頼' }]);
+  const next = await edit(other.body.commit, [{ op: 'append', path: livePath, text: '続き' }], undefined, undefined, requestId);
+  assert.equal(next.status, 200);
+  const list = await (await owner.history()).text();
+  const group = list.split('<section>').find(section => section.includes(requestId)).split('</section>')[0];
+  assert.ok(group.includes(first) && group.includes(next.body.commit) && !group.includes(other.body.commit));
+});
+
 test('History excludes unpublished drafts and protects notes removed from the allowlist', async t => {
   const { initialCommit, baseUrl, edit, get, restart, publish, remoteHead } = await fixture(t, false, [], undefined, true);
   const created = await edit(initialCommit, [{ op: 'create', path: missingPath, text: 'created' }]);
   const { commit, requestId } = created.body;
   const deletion = await edit(commit, [{ op: 'delete', path: missingPath }], undefined, undefined, requestId);
   assert.equal(deletion.body.error, 'approval_required');
+  assert.equal(deletion.body.requestId, requestId);
   const pending = (await get('/api/proposal')).body;
   assert.equal(pending.requestId, requestId);
   const owner = await ownerLogin(t, baseUrl);
@@ -842,13 +885,18 @@ for (const byte of [0xff, 0xe5]) {
   });
 }
 
-test('Retry reports a later update to a merge destination even when only the source was removed', async t => {
+test('History and retry report a later update to a merge destination even when only the source was removed', async t => {
   const { edit, publish, initialCommit, remoteHead, retry, baseUrl } = await fixture(t, false, [], undefined, true);
   await edit(initialCommit, [{ op: 'merge', path: livePath, from: relatedPath, text: initialText }]);
-  const { open, decide } = await ownerLogin(t, baseUrl);
+  const { open, decide, history } = await ownerLogin(t, baseUrl);
   assert.equal((await decide((await open()).ticket, 'approve')).status, 200);
   const candidate = remoteHead();
-  const next = await publish(livePath, 'PC', true);
+  const next = await publish(livePath, '統合後の PC 編集', true);
+  const html = await (await history(candidate)).text();
+  assert.match(html, /削除[\s\S]*関連 ノート\.md[\s\S]*ファイルなし/);
+  assert.match(html, /統合先（本文の変更なし）[\s\S]*共有🚲\.md[\s\S]*統合元：[\s\S]*関連 ノート\.md[\s\S]*統合後の PC 編集/);
+  assert.ok(html.includes(`最終変更：<code>${next}</code>`));
+  assert.equal(html.match(/変更前<\/h3>/g).length, 1);
   assert.equal((await retry(candidate)).body.superseded, true);
   assert.equal(remoteHead(), next);
 });
@@ -1443,10 +1491,15 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
     assert.equal(moved.isError, false, JSON.stringify(moved.body));
     assert.equal((await result(next.access_token, missingPath)).text, relatedText);
     const deletion = { commit: remoteHead(), operations: [{ op: 'delete', path: livePath }] };
-    assert.equal((await tool(next.access_token, 'edit_notes', deletion)).body.error, 'approval_required');
+    const approval = await tool(next.access_token, 'edit_notes', deletion);
+    assert.equal(approval.body.error, 'approval_required');
+    assert.match(approval.body.requestId, /^[a-f0-9]{64}$/);
     const pending = (await tool(next.access_token, 'read_proposal', {})).body;
     assert.equal(pending.source, 'chatgpt');
-    assert.equal((await tool(next.access_token, 'retry_proposal', { retry: pending.candidate })).body.error, 'approval_required');
+    assert.equal(pending.requestId, approval.body.requestId);
+    const retry = await tool(next.access_token, 'retry_proposal', { retry: pending.candidate });
+    assert.equal(retry.body.error, 'approval_required');
+    assert.equal(retry.body.requestId, pending.requestId);
     assert.equal((await tool(next.access_token, 'read_proposal', { candidate: pending.candidate, path: livePath })).body.deleted, true);
     assert.deepEqual(await result(next.access_token, livePath), { ...note, commit: deletion.commit });
     assert.equal(remoteHead(), deletion.commit);
@@ -1454,6 +1507,7 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
     const resolution = await tool(next.access_token, 'edit_notes', { commit: pc, resolve: pending.candidate,
       operations: [{ op: 'append', path: livePath, text: 'AI\n' }] });
     assert.equal(resolution.body.error, 'approval_required');
+    assert.equal(resolution.body.requestId, pending.requestId);
     assert.equal(remoteHead(), pc);
     const { open, decide } = await ownerLogin(t, baseUrl);
     assert.equal((await decide((await open()).ticket, 'cancel')).status, 200);

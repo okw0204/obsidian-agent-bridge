@@ -83,8 +83,8 @@ export function historyList(batches: Batch[]) {
 }
 
 export function historyDetail(batch: Batch, base: string, current: string, changes: {
-  path: string; before: string | null | undefined; after: string | null | undefined;
-  later?: { commit: string; text: string | null | undefined };
+  path: string; from?: string; unchanged: boolean; before: string | null | undefined; after: string | null | undefined;
+  later?: { path: string; commit: string; text: string | null | undefined };
 }[]) {
   return page('編集バッチの変更内容', `
     <dl>
@@ -95,13 +95,17 @@ export function historyDetail(batch: Batch, base: string, current: string, chang
       <dt>現在の共有先の commit</dt><dd><code>${current}</code></dd>
     </dl>
     ${changes.some(change => change.later) ? '<p class="warning">後続変更があります。変更前の内容に戻すと、その後の編集も失うおそれがあります。</p>' : ''}
-    ${changes.map(({ path, before, after, later }) => `<section>
-      <h2>${before === null ? '作成' : after === null ? '削除' : '変更'}　<code><bdi>${display(path)}</bdi></code></h2>
-      <div class="comparison">
+    ${changes.map(({ path, from, unchanged, before, after, later }) => `<section>
+      <h2>${from ? (unchanged ? '統合先（本文の変更なし）' : '統合先（変更）')
+      : before === null ? '作成' : after === null ? '削除' : '変更'}　<code><bdi>${display(path)}</bdi></code></h2>
+      ${from ? `<p>統合元：<code><bdi>${display(from)}</bdi></code></p>` : ''}
+      ${unchanged ? `<h3>反映時の本文</h3>${note(after)}` : `<div class="comparison">
         <div><h3>変更前</h3>${note(before)}</div>
         <div><h3>変更後（反映時）</h3>${note(after)}</div>
-      </div>
-      ${later ? `<h3>後続変更後の共有状態</h3><p>このパスの最終変更：<code>${later.commit}</code></p>
+      </div>`}
+      ${later ? `<h3>後続変更後の共有状態</h3>
+        ${later.path === path ? '' : `<p>移動先：<code><bdi>${display(later.path)}</bdi></code></p>`}
+        <p>このパスの最終変更：<code>${later.commit}</code></p>
         ${later.text === null ? '<p>現在、このパスに通常のノートはありません。</p>' : note(later.text)}`
       : '<p>このパスに後続変更はありません。</p>'}
     </section>`).join('')}`);

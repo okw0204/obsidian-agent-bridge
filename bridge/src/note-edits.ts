@@ -41,6 +41,7 @@ const metadata = z.object({
   id: revision, requestId: requestId.optional(),
   source: z.enum(['muse', 'chatgpt']), reasons: z.array(z.string()), branch: z.string(),
   conflicted: z.boolean().optional(),
+  move: z.object({ path: z.string(), to: z.string() }).optional(),
   merges: z.array(z.object({ from: z.string(), path: z.string() })),
 });
 interface Candidate { base: string; candidate: string; paths: string[]; source: Source; requestId: string }
@@ -50,6 +51,7 @@ export interface Batch {
   commit: string;
   date: string;
   source: Source;
+  move?: z.infer<typeof metadata>['move'];
 }
 type Proposal = Candidate & Pick<z.infer<typeof metadata>, 'merges' | 'reasons' | 'conflicted'> & {
   original?: { candidate: string; paths: string[] };
@@ -66,12 +68,15 @@ type QueueState = { status: 'pending'; proposal: Proposal; shared: NoteSnapshot 
 type Action = z.infer<typeof ownerAction>;
 export interface ApprovalQueue {
   history(tip: string): Promise<Batch[]>;
-  batch(commit: string, tip: string): Promise<{ base: string; paths: string[]; later: Map<string, string> } | undefined>;
+  batch(commit: string, tip: string, batches: Batch[]): Promise<{
+    base: string; paths: string[]; merges: Proposal['merges']; later: Map<string, { path: string; commit: string }>;
+  } | undefined>;
   inspect(): Promise<QueueState>;
   lastApproved(): Promise<string>;
   decide(candidate: string, action: Action, expires: number): Promise<Result>;
 }
 const failure = (status: number, error: string) => ({ status, body: { error } });
+const approvalRequired = (requestId: string) => ({ status: 409, body: { error: 'approval_required', requestId } });
 function hasBody(bytes: Buffer) {
   const text = bytes.toString('utf8');
   const opening = /^\uFEFF?---[ \t]*(?:\r\n|\n|\r)/.exec(text);
@@ -146,25 +151,46 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       const info = metadata.safeParse(value);
       if (!info.success || info.data.branch !== branch) continue;
       const { id, source, requestId = id } = info.data;
-      batches.push({ commit: match[1]!, date: match[2]!, source, id, requestId });
+      batches.push({ commit: match[1]!, date: match[2]!, source, id, requestId, move: info.data.move });
     }
     if ((await closed)[0] !== 0) throw new NoteReadError(503);
     return batches;
   }
 
-  async function batch(commit: string, tip: string) {
+  async function batch(commit: string, tip: string, batches: Batch[]) {
     const draft = await visibleDraft(commit);
     if (!draft) return;
-    const later = new Map<string, string>();
-    if (commit !== tip) {
-      for (const path of draft.paths) {
-        // Comparing endpoints alone misses changes that were subsequently undone.
-        const last = await local('--literal-pathspecs', 'log', '--full-history', '--simplify-merges', '--show-pulls',
-          '--ancestry-path', '-1', '--format=%H', `${commit}..${tip}`, '--', path);
-        if (last) later.set(path, last.trim());
-      }
+    const later = new Map<string, { path: string; commit: string }>();
+    const moves = new Map<string, Map<string, string>>();
+    for (const batch of batches) {
+      if (!batch.move) continue;
+      const { path, to } = batch.move;
+      if (!moves.has(path)) moves.set(path, new Map());
+      moves.get(path)!.set(batch.commit, to);
     }
-    return { base: draft.base, paths: draft.paths, later };
+    const log = ['--literal-pathspecs', 'log', '--full-history', '--simplify-merges', '--show-pulls',
+      '--ancestry-path', '--format=%H'];
+    const { merges } = draft.info;
+    const paths = [...targets(draft.paths, merges)];
+    for (const original of paths) {
+      let path = original;
+      let since = commit;
+      while (since !== tip && moves.has(path)) {
+        // A deletion or recreation before the move means a different note now owns this path.
+        const changes = await local(...log, '--no-renames', '--diff-merges=first-parent', '--diff-filter=AD',
+          '--reverse', `${since}..${tip}`, '--', path);
+        const first = changes.split('\n', 1)[0]!;
+        const to = moves.get(path)!.get(first);
+        if (!to) break;
+        if (!allowed.has(to)) return;
+        since = first;
+        path = to;
+      }
+      // Comparing endpoints alone misses changes that were subsequently undone.
+      const last = since === tip ? '' : (await local(...log, '-1', `${since}..${tip}`, '--', path)).trim();
+      if (last || since !== commit) later.set(original, { path, commit: last || since });
+    }
+    return { base: draft.base, paths, merges, later };
   }
 
   const requestFile = join(repo, 'bridge-edit.json');
@@ -435,7 +461,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       context.env.GIT_AUTHOR_DATE = context.env.GIT_COMMITTER_DATE = request.date;
       const requestId = previous?.requestId ?? edit.requestId ?? request.id;
       const message = JSON.stringify({
-        source, branch, reasons: [...reasons], merges, id: request.id, requestId,
+        source, branch, reasons: [...reasons], merges, move, id: request.id, requestId,
         conflicted: reasons.has(conflict) || undefined
       });
       const candidate = (await git('-c', 'commit.gpgSign=false', 'commit-tree', tree, '-p', commit, '-m', message)).trim();
@@ -446,7 +472,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       await rm(requestFile);
       if (previous?.original) await git('update-ref', '-d', originalRef(previous.candidate));
       if (stale) return failure(409, 'revision_changed');
-      if (reasons.size) return failure(409, 'approval_required');
+      if (reasons.size) return approvalRequired(requestId);
       const result = await send(context, { base: commit, candidate, paths, source, requestId }, expires);
       if (result.status === 200) await finish(candidate, 'automatic');
       return result;
@@ -545,7 +571,7 @@ fi
     if (state.status === 'restricted') return failure(409, 'proposal_changed');
     const { proposal } = state;
     if (proposal.base !== state.shared.commit) return failure(409, 'revision_changed');
-    if (proposal.reasons.length && action === 'retry') return failure(409, 'approval_required');
+    if (proposal.reasons.length && action === 'retry') return approvalRequired(proposal.requestId);
     if (!proposal.reasons.length && action === 'approve') return failure(409, 'proposal_changed');
     if (action === 'approve') await local('update-ref', attemptRef, candidate);
     const result = await workspace(proposal.base, proposal.source, context => send(context, proposal, expires));

@@ -6,8 +6,12 @@
 
 既存の無料固定 URL と ngrok v3 を使う。公開許可を得るまではトンネルと `bridge-reader.target` を起動・有効化しない。実 Vault は接続しない。
 
-1. VPS に Git、Node.js 26、Poppler、Xvfb、xauth、dbus-run-session、公式 Obsidian の deb 版、ngrok を用意する。各コマンドは systemd の標準 PATH に置く。`/opt/Obsidian/obsidian` は公式パッケージの実行ファイルを使う。sandbox が使えない場合はパッケージの権限と OS のユーザー名前空間の設定を確認し、sandbox を無効にしない。
-2. `bridge-api`、`bridge-desktop`、`bridge-tunnel` を別々の非 root ユーザーとして作り、各ホームを永続領域に置く。例：`sudo useradd -m -s /usr/sbin/nologin bridge-api`。ホームは各本人だけが読めるようにする。Obsidian のプロファイルには架空データ以外を入れない。読み取りは Git から行うため、Obsidian に Git の鍵や作業用コピーは不要。
+この構成は Git から直接読み取り、Obsidian を起動しない。sandbox を有効にした Obsidian でのノート表示は未確認のため、編集には使わない。
+
+旧版から更新する場合は、先に旧版の手順で全停止する。`sudo systemctl stop bridge-desktop` で停止し、`systemctl is-active bridge-desktop` が `inactive` になったら、旧版で配置した `/etc/systemd/system/bridge-desktop.service` を取り除く。ユーザーとプロファイルは残す。
+
+1. VPS に Git、Node.js 26、Poppler、ngrok を用意する。各コマンドは systemd の標準 PATH に置く。
+2. `bridge-api`、`bridge-tunnel` を別々の非 root ユーザーとして作り、各ホームを永続領域に置く。例：`sudo useradd -m -s /usr/sbin/nologin bridge-api`。ホームは各本人だけが読めるようにする。
 3. `/opt/obsidian-agent-bridge` に対象版を配置し、`bridge/` で `npm ci && npm run build` を実行する。配備後のコードはサービスユーザーに書き込ませない。
 4. `bridge-api` のホームに架空 Vault 専用の bare リポジトリを作り、`origin` に GitHub の SSH URL を登録する。読み取り専用のデプロイ鍵を使い、ホスト鍵を照合して登録する。`sudo -Hu bridge-api git -C /home/bridge-api/vault.git fetch origin <対象ブランチ>` が対話なしで成功することを確認する。
 5. `bridge-tunnel` のホームに既存の ngrok 認証設定を本人だけが読める状態で置く。`sudo -Hu bridge-tunnel ngrok config check` で確認する。旧トンネルや検証用の停止タイマーが残っていないこと、対象ポートが空いていることを確認する。
@@ -39,26 +43,26 @@ BRIDGE_CHATGPT_REDIRECT_URI=<ChatGPTが指定するHTTPSコールバックURL>
 ```sh
 sudo install -m 644 deploy/bridge-* /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl start bridge-api bridge-desktop
+sudo systemctl start bridge-api
 curl --max-time 15 -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8788/api/note
 ```
 
-`bridge-api.socket` が `127.0.0.1:8788` を確保できない場合はトンネルも起動しない。API の再起動中も systemd がポートを保持する。タイムアウトするか未認証の応答が `401` 以外なら、公開せずに `sudo journalctl -b -u bridge-api` で原因を調べる。Obsidian の renderer が非 root で起動し、`/proc/<rendererのPID>/status` で `Seccomp: 2` を確認できるまで公開しない。
+`bridge-api.socket` が `127.0.0.1:8788` を確保できない場合はトンネルも起動しない。API の再起動中も systemd がポートを保持する。タイムアウトするか未認証の応答が `401` 以外なら、公開せずに `sudo journalctl -b -u bridge-api` で原因を調べる。
 
 ## 公開許可後の起動と停止
 
 ```sh
 sudo systemctl enable --now bridge-reader.target
-systemctl show bridge-api bridge-desktop bridge-tunnel -p Id -p ActiveState -p Result -p NRestarts
+systemctl show bridge-api bridge-tunnel -p Id -p ActiveState -p Result -p NRestarts
 ```
 
-3 件とも `active` か確認する。target の状態だけでは接続成功と判断できない。通常の OS 再起動時も自動起動する。設定変更後は `sudo systemctl restart bridge-reader.target` で読み直す。
+両サービスが `active` か確認する。target の状態だけでは接続成功と判断できない。通常の OS 再起動時も自動起動する。設定変更後は `sudo systemctl restart bridge-reader.target` で読み直す。
 
-全停止して次回起動も止めるには `sudo systemctl disable --now bridge-reader.target` を実行する。準備中など target が未起動なら `sudo systemctl stop bridge-tunnel bridge-api.socket bridge-api.service bridge-desktop` も実行する。各サービスが `inactive`、`Result=success` になり、`systemctl is-active bridge-api.socket` も `inactive` で、公開 URL から取得できなくなったことを確認する。再開には上記の `enable --now` を使う。
+全停止して次回起動も止めるには `sudo systemctl disable --now bridge-reader.target` を実行する。準備中など target が未起動なら `sudo systemctl stop bridge-tunnel bridge-api.socket bridge-api.service` も実行する。各サービスが `inactive`、`Result=success` になり、`systemctl is-active bridge-api.socket` も `inactive` で、公開 URL から取得できなくなったことを確認する。再開には上記の `enable --now` を使う。
 
 ## 障害から復旧する
 
-意図しない終了時は 10 秒後に再起動する。`NRestarts` の増加や `activating` の繰り返しは異常として調べる。`sudo journalctl -b -u bridge-api -u bridge-desktop -u bridge-tunnel` で停止指示と異常終了を区別し、ログは外部に転載しない。トンネルの切断時はネットワークと固定 URL の重複、`503` なら Git の鍵と対象ブランチを確認する。設定不良や状態破損時は全停止し、原因を直してから再開する。通常復旧で OAuth データベースや鍵を再作成しない。VPS 全損時は GitHub から再取得し、失った鍵を失効・再発行して両 AI を再登録する。
+意図しない終了時は 10 秒後に再起動する。`NRestarts` の増加や `activating` の繰り返しは異常として調べる。`sudo journalctl -b -u bridge-api -u bridge-tunnel` で停止指示と異常終了を区別し、ログは外部に転載しない。トンネルの切断時はネットワークと固定 URL の重複、`503` なら Git の鍵と対象ブランチを確認する。設定不良や状態破損時は全停止し、原因を直してから再開する。通常復旧で OAuth データベースや鍵を再作成しない。VPS 全損時は GitHub から再取得し、失った鍵を失効・再発行して両 AI を再登録する。
 
 ## スマホでの受け入れ確認
 

@@ -9,6 +9,8 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { inflateSync } from 'node:zlib';
 import { createApp } from '../dist/app.js';
+import { isolatedMove } from '../dist/isolated-move.js';
+import { moveNotes } from '../dist/obsidian-move.js';
 
 const branch = 'vault-notes';
 
@@ -17,14 +19,17 @@ test('Public reader rejects missing HTTPS or write credentials before listening,
   t.after(() => rm(root, { recursive: true, force: true }));
   execFileSync('git', ['init', '--quiet', '--bare', root]);
   for (const override of [{ BRIDGE_CHATGPT_ORIGIN: 'http://127.0.0.1:8788' },
-    { BRIDGE_CHATGPT_WRITE: '1' }, { BRIDGE_MUSE_WRITE_TOKEN: 'c'.repeat(64) }]) {
+  { BRIDGE_CHATGPT_WRITE: '1' }, { BRIDGE_MUSE_WRITE_TOKEN: 'c'.repeat(64) },
+  { BRIDGE_ISOLATED_MOVE: '1' }, { BRIDGE_MOVE_VAULT: root }]) {
     const child = spawn(process.execPath, ['dist/main.js', 'public-reader'], {
       timeout: 5000,
-      env: { PATH: process.env.PATH, BRIDGE_GIT_DIR: root, BRIDGE_BRANCH: branch,
+      env: {
+        PATH: process.env.PATH, BRIDGE_GIT_DIR: root, BRIDGE_BRANCH: branch,
         BRIDGE_ALLOWED_NOTES: JSON.stringify([livePath]), BRIDGE_MUSE_TOKEN: museToken,
         BRIDGE_CHATGPT_ORIGIN: 'https://reader.example', BRIDGE_CHATGPT_DATABASE: join(root, 'oauth.sqlite'),
         BRIDGE_CHATGPT_CONNECTION_KEY: 'b'.repeat(64), BRIDGE_CHATGPT_REDIRECT_URI: 'https://client.example/callback',
-        ...override },
+        ...override
+      },
     });
     let output = '';
     for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { output += data; });
@@ -168,10 +173,12 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
   await listening;
   const port = server.address().port;
   const baseUrl = `http://127.0.0.1:${port}`;
-  const chatgpt = chatgptEnabled ? { origin: baseUrl, database: join(root, 'oauth.sqlite'),
-    connectionKey: 'b'.repeat(64), redirectUri: `${baseUrl}/client-callback` } : undefined;
+  const chatgpt = chatgptEnabled ? {
+    origin: baseUrl, database: join(root, 'oauth.sqlite'),
+    connectionKey: 'b'.repeat(64), redirectUri: `${baseUrl}/client-callback`
+  } : undefined;
   const app = (excluded = []) => createApp({
-    moveVault: moveVault ?? join(root, 'scratch'),
+    runMove: moveVault === true ? isolatedMove : moveNotes.bind(null, moveVault ?? join(root, 'scratch')),
     owner: writable ? { origin: baseUrl, userId: '12345', clientId: 'local-client', clientSecret: 'a'.repeat(40) } : undefined,
     repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath, unlinkedPath, relatedPath, ...extraPaths]
       .filter(path => !excluded.includes(path)), museToken, chatgpt,
@@ -212,7 +219,10 @@ if (command === 'move') {
     const embeds = Array.from(note.text.matchAll(/!\\[.*?\\]\\(([^)]+)\\)/g),
       m => ({ original: m[0], link: m[1], position: position(m) }));
     const front = /^---\\nrelated: "(\\[\\[([^\\]]+)\\]\\])".*\\n---/.exec(note.text);
-    note.cache = { text: note.text, links: front ? links.filter(l => l.position.start.offset >= front[0].length) : links,
+    note.cache = {
+      headings: Array.from(note.text.matchAll(/^#+ (.+)$/gm), m => ({ heading: m[1] })),
+      blocks: Object.fromEntries(Array.from(note.text.matchAll(/ \\^([\\w-]+)$/gm), m => [m[1], {}])),
+      links: front ? links.filter(l => l.position.start.offset >= front[0].length) : links,
       referenceLinks, embeds, frontmatterPosition: front && position(front),
       frontmatterLinks: front && [{ original: front[1], link: front[2] }] };
   }
@@ -229,12 +239,7 @@ if (command === 'move') {
       },
     },
   };
-  const obsidian = {
-    parseLinktext: link => ({ path: link.split('#')[0], subpath: link.slice(link.split('#')[0].length) }),
-    resolveSubpath: ({ text }, part) => text.includes(part.startsWith('#^') ? part.slice(1) : '# ' + part.slice(1)),
-  };
-  const require = createRequire(import.meta.url);
-  const output = await runInNewContext(a.slice(5), { app, require: id => id === 'obsidian' ? obsidian : require(id) });
+  const output = await runInNewContext(a.slice(5), { app, require: createRequire(import.meta.url) });
   console.log('=> ' + output);
 } else process.exit(1);`, { mode: 0o700 });
       const previous = process.env.PATH;
@@ -388,13 +393,14 @@ test('A new same-name candidate pins the original target even if the CLI still p
 });
 
 test('Official Obsidian CLI preserves references through REST and Git',
-  { skip: !process.env.BRIDGE_TEST_MOVE_VAULT }, async t => {
+  { skip: !process.env.BRIDGE_TEST_MOVE_VAULT && process.env.BRIDGE_TEST_ISOLATED_MOVE !== '1' }, async t => {
     const to = 'Archive/Renamed.md';
     const shadow = `Other/${livePath}`;
-    const { publish, edit, remoteGit } = await fixture(t, false, [to, shadow], [imagePath], true, process.env.BRIDGE_TEST_MOVE_VAULT);
+    const vault = process.env.BRIDGE_TEST_ISOLATED_MOVE === '1' ? true : process.env.BRIDGE_TEST_MOVE_VAULT;
+    const { publish, edit, remoteGit } = await fixture(t, false, [to, shadow], [imagePath], true, vault);
     await publish(shadow, initialText);
     const front = '---\nrelated: "[[Future]]" # [[Future]]\n---\n';
-    await publish(livePath, front + '# Title\n本文 ^id\n![image](./pixel.png)');
+    await publish(livePath, front + '# Title\n本文 ^id\n\n![image](./pixel.png)');
     const commit = await publish(relatedPath, '[[Notes/共有🚲#^id]]\n\n[Read][id]\n\n[id]: ../Notes/共有🚲.md#Title');
     const result = await edit(commit, [{ op: 'move', path: livePath, to }]);
     assert.equal(result.status, 200, JSON.stringify(result.body));
@@ -407,6 +413,29 @@ test('Official Obsidian CLI preserves references through REST and Git',
     assert.equal(resolved, imagePath);
     assert.match(remoteGit('show', `${branch}:${relatedPath}`), /Renamed.*#\^id[\s\S]*Renamed.*#Title/);
   });
+
+test('An isolated worker cannot publish unrelated content by reporting a successful move', async t => {
+  const bin = await mkdtemp(join(tmpdir(), 'worker-'));
+  const previous = process.env.PATH;
+  t.after(async () => {
+    process.env.PATH = previous;
+    await rm(bin, { recursive: true, force: true });
+  });
+  await writeFile(join(bin, 'bridge-isolated-move'), `#!/usr/bin/env node
+let data = '';
+for await (const chunk of process.stdin) data += chunk;
+const { notes, move } = JSON.parse(data.split('\\n')[0]);
+const result = new Map(notes);
+result.set(move.to, result.get(move.path) + 'unexpected');
+result.delete(move.path);
+console.log(JSON.stringify([...result]));
+`, { mode: 0o700 });
+  process.env.PATH = bin + ':' + previous;
+  const { initialCommit, edit, remoteHead } = await fixture(t, false, [], [], true, true);
+  const result = await edit(initialCommit, [{ op: 'move', path: livePath, to: missingPath }]);
+  assert.equal(result.status, 503);
+  assert.equal(remoteHead(), initialCommit);
+});
 
 test('Unexpected changes on Obsidian reread never reach the shared branch', async t => {
   const { enableMoves, edit, remoteHead, initialCommit } = await fixture(t, false, [], undefined, true);
@@ -432,9 +461,10 @@ test('An ambiguous same-name link asks for clarification before sending', async 
 for (const count of [9, 10]) test(`Move counts ${count} notes including related changes`, async t => {
   const paths = Array.from({ length: count - 1 }, (_, i) => `Archive/Ref${i}.md`);
   const to = 'Archive/Moved.md';
+  const isolated = process.env.BRIDGE_TEST_ISOLATED_MOVE === '1';
   const { enableMoves, initialCommit, edit, remoteHead, baseUrl, remoteGit } =
-    await fixture(t, false, [...paths, to], undefined, true);
-  await enableMoves();
+    await fixture(t, false, [...paths, to], undefined, true, isolated || undefined);
+  if (!isolated) await enableMoves();
   const created = await edit(initialCommit, paths.map(path => ({ op: 'create', path, text: '[[Notes/共有🚲]]' })));
   const commit = created.body.commit;
   const moved = await edit(commit, [{ op: 'move', path: livePath, to }]);
@@ -532,7 +562,7 @@ test('Approval counts changed notes instead of operations', async t => {
   const trackingUpdate = await auditTrackingUpdate();
   const create = paths.map(path => ({ op: 'create', path, text: '# new\n' }));
   const nine = await edit(initialCommit, [...create.slice(0, 9), { op: 'append', path: paths[0], text: 'more\n' },
-    { op: 'append', path: livePath, text: '' }]);
+  { op: 'append', path: livePath, text: '' }]);
   assert.equal(nine.status, 200);
   assert.deepEqual(nine.body.paths, paths.slice(0, 9));
   assert.equal(await trackingUpdate(), nine.body.commit);
@@ -611,8 +641,10 @@ async function ownerLogin(t, baseUrl) {
       return { html, ticket: /name="ticket" value="([^"]+)"/.exec(html)?.[1] };
     },
     decide(ticket, action, origin = baseUrl) {
-      return fetch(`${baseUrl}/owner/decision`, { method: 'POST', headers: { cookie, origin, connection: 'close' },
-        body: new URLSearchParams({ ticket, action }) });
+      return fetch(`${baseUrl}/owner/decision`, {
+        method: 'POST', headers: { cookie, origin, connection: 'close' },
+        body: new URLSearchParams({ ticket, action })
+      });
     },
   };
 }
@@ -782,8 +814,10 @@ test('Only the logged-in owner can send the exact proposal shown, once', async t
   assert.match(html, /共有ノート/);
   assert.match(html, /&lt;script&gt;not markup&lt;\/script&gt;/);
   assert.doesNotMatch(html, /<script>|exclusive secret marker/);
-  const unauth = await fetch(`${baseUrl}/owner/decision`, { method: 'POST', body: new URLSearchParams({ ticket, action: 'approve' }),
-    headers: { authorization: `Bearer ${museWriteToken}`, origin: baseUrl } });
+  const unauth = await fetch(`${baseUrl}/owner/decision`, {
+    method: 'POST', body: new URLSearchParams({ ticket, action: 'approve' }),
+    headers: { authorization: `Bearer ${museWriteToken}`, origin: baseUrl }
+  });
   assert.ok([401, 403].includes(unauth.status));
   assert.equal((await decide(ticket, 'approve', 'https://other.invalid')).status, 403);
   assert.equal((await decide(`${ticket}x`, 'approve')).status, 403);
@@ -1346,9 +1380,11 @@ test('Muse reads only permitted images and individual PDF pages without changing
   const commit = await publish(livePath, `![[${hiddenImage}]]`);
   const read = (path, page) => get('/api/attachment', page === undefined ? { path } : { path, page });
   assert.equal((await get('/api/attachment', { path: imagePath }, { token: null })).status, 401);
-  assert.deepEqual(await read(imagePath), { status: 200, body: {
-    path: imagePath, commit, mimeType: 'image/png', data: png.toString('base64'),
-  } });
+  assert.deepEqual(await read(imagePath), {
+    status: 200, body: {
+      path: imagePath, commit, mimeType: 'image/png', data: png.toString('base64'),
+    }
+  });
   const motionPhoto = await read(jpegPath);
   assert.equal(motionPhoto.status, 200);
   assert.equal(motionPhoto.body.mimeType, 'image/jpeg');
@@ -1384,8 +1420,10 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
     redirect: 'manual', signal: AbortSignal.timeout(4000), ...options,
     headers: { connection: 'close', ...options.headers },
   });
-  const jsonPost = (path, body, headers = {}) => request(path, { method: 'POST',
-    headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  const jsonPost = (path, body, headers = {}) => request(path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body)
+  });
   const mcp = (token, method, params) => jsonPost('/mcp', { jsonrpc: '2.0', id: 1, method, params },
     { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream' });
   const denied = await mcp(museToken, 'tools/list');
@@ -1411,9 +1449,11 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
   const { client_id } = await registration.json();
   const verifier = 'a'.repeat(43);
   const authorize = new URL(discovery.authorization_endpoint);
-  authorize.search = new URLSearchParams({ client_id, response_type: 'code', redirect_uri: chatgpt.redirectUri,
+  authorize.search = new URLSearchParams({
+    client_id, response_type: 'code', redirect_uri: chatgpt.redirectUri,
     resource, scope: write ? advertisedScope : 'notes:read', state: 'client-state', code_challenge_method: 'S256',
-    code_challenge: createHash('sha256').update(verifier).digest('base64url') });
+    code_challenge: createHash('sha256').update(verifier).digest('base64url')
+  });
   const cookies = new Map();
   function remember(response) {
     for (const entry of response.headers.getSetCookie()) {
@@ -1432,8 +1472,10 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
   const consentText = await consentPage.text();
   assert.match(consentText, /ノートと添付ファイルの読み取りを許可/);
   assert.equal(consentText.includes('通常編集も許可'), write);
-  const consent = key => request(interaction, { method: 'POST', headers: { origin: baseUrl, cookie: cookie() },
-    body: new URLSearchParams({ key }) });
+  const consent = key => request(interaction, {
+    method: 'POST', headers: { origin: baseUrl, cookie: cookie() },
+    body: new URLSearchParams({ key })
+  });
   const opaqueOrigin = await request(interaction, {
     method: 'POST', headers: { origin: 'null', cookie: cookie() },
     body: new URLSearchParams({ key: chatgpt.connectionKey }),
@@ -1451,8 +1493,10 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
   assert.equal(callback.origin + callback.pathname, chatgpt.redirectUri);
   assert.equal(callback.searchParams.get('state'), 'client-state');
   const tokenRequest = args => request(discovery.token_endpoint, { method: 'POST', body: new URLSearchParams({ client_id, ...args }) });
-  const issued = await tokenRequest({ grant_type: 'authorization_code', code: callback.searchParams.get('code'),
-    code_verifier: verifier, redirect_uri: chatgpt.redirectUri, resource });
+  const issued = await tokenRequest({
+    grant_type: 'authorization_code', code: callback.searchParams.get('code'),
+    code_verifier: verifier, redirect_uri: chatgpt.redirectUri, resource
+  });
   assert.equal(issued.status, 200, await issued.clone().text());
   const tokens = await issued.json();
   assert.ok(tokens.refresh_token);
@@ -1568,16 +1612,20 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
     assert.deepEqual(await result(next.access_token, livePath), { ...note, commit: deletion.commit });
     assert.equal(remoteHead(), deletion.commit);
     const pc = await publish(livePath, 'PC\n', true);
-    const resolution = await tool(next.access_token, 'edit_notes', { commit: pc, resolve: pending.candidate,
-      operations: [{ op: 'append', path: livePath, text: 'AI\n' }] });
+    const resolution = await tool(next.access_token, 'edit_notes', {
+      commit: pc, resolve: pending.candidate,
+      operations: [{ op: 'append', path: livePath, text: 'AI\n' }]
+    });
     assert.equal(resolution.body.error, 'approval_required');
     assert.equal(resolution.body.requestId, pending.requestId);
     assert.equal(remoteHead(), pc);
     const { open, decide } = await ownerLogin(t, baseUrl);
     assert.equal((await decide((await open()).ticket, 'cancel')).status, 200);
     assert.equal(remoteHead(), pc);
-    assert.equal((await tool(next.access_token, 'edit_notes', { commit: pc,
-      operations: [{ op: 'append', path: livePath, text: 'next' }] })).isError, false);
+    assert.equal((await tool(next.access_token, 'edit_notes', {
+      commit: pc,
+      operations: [{ op: 'append', path: livePath, text: 'next' }]
+    })).isError, false);
   } else {
     const call = await mcp(next.access_token, 'tools/call', { name: 'edit_notes', arguments: args });
     const outcome = await call.json();

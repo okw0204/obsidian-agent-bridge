@@ -1,0 +1,3 @@
+Cmnd_Alias BRIDGE_ISOLATED_MOVE = /usr/local/libexec/bridge-isolated-move ""
+Defaults!BRIDGE_ISOLATED_MOVE env_reset, !use_pty
+bridge-editor ALL=(root) NOPASSWD: NOSETENV: NOLOG_INPUT: NOLOG_OUTPUT: BRIDGE_ISOLATED_MOVE

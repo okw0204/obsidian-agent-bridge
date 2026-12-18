@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { NoteReadError, type NoteSnapshot } from './git-notes.js';
-import { moveNotes } from './obsidian-move.js';
+import type { isolatedMove } from './isolated-move.js';
 import { UnclearLink } from './move-links.js';
 
 const exec = promisify(execFile);
@@ -90,7 +90,7 @@ function hasBody(bytes: Buffer) {
 }
 
 export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<string>, snapshot: (pinned?: string) => Promise<NoteSnapshot>,
-  moveVault?: string, attachmentPaths: readonly string[] = []) {
+  runMove?: typeof isolatedMove, attachmentPaths: readonly string[] = []) {
   let tail = Promise.resolve();
   const shared = `refs/heads/${branch}`;
 
@@ -245,8 +245,10 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       if (!permitted(request.edit) || (request.edit.resolve && !await visibleDraft(request.edit.resolve))) {
         return { status: 'restricted', candidate: request.id, interrupted: true };
       }
-      return { status: 'interrupted', candidate: request.id, reason: 'preparation_interrupted',
-        move: request.edit.operations[0]?.op === 'move' };
+      return {
+        status: 'interrupted', candidate: request.id, reason: 'preparation_interrupted',
+        move: request.edit.operations[0]?.op === 'move'
+      };
     }
     return inspectCandidate();
   }
@@ -295,10 +297,12 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
   async function workspace(commit: string, source: Source, run: (context: Workspace) => Promise<Result>) {
     const work = await mkdtemp(join(tmpdir(), 'bridge-edit-'));
     try {
-      const env = { ...gitEnv, GIT_INDEX_FILE: join(work, 'index'),
+      const env = {
+        ...gitEnv, GIT_INDEX_FILE: join(work, 'index'),
         GIT_AUTHOR_NAME: `Obsidian Bridge (${source})`, GIT_AUTHOR_EMAIL: 'bridge@users.noreply.github.com',
         GIT_COMMITTER_NAME: 'Obsidian Bridge', GIT_COMMITTER_EMAIL: 'bridge@users.noreply.github.com',
-        BRIDGE_PUSH_BASE: commit, BRIDGE_PUSH_REF: shared, BRIDGE_PRE_PUSH: '' };
+        BRIDGE_PUSH_BASE: commit, BRIDGE_PUSH_REF: shared, BRIDGE_PRE_PUSH: ''
+      };
       const git = async (...args: string[]) => (await exec('git', args, { cwd: repo, env, timeout: 15_000 })).stdout;
       return await run({ git, work, env });
     } finally {
@@ -326,7 +330,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     if (stale && !resume) return failure(409, 'revision_changed');
     // Reconstruct a stale draft for comparison only, never apply its offsets to newer text.
     const view = stale ? await snapshot(commit) : latest;
-    if (move && !moveVault) return failure(503, 'move_unavailable');
+    if (move && !runMove) return failure(503, 'move_unavailable');
     const request = resume ?? { id: randomBytes(32).toString('hex'), edit, source, branch, date: new Date().toISOString() };
     // A partial write must remain visible and block further edits after a crash.
     if (!resume) {
@@ -338,7 +342,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       const { git, work } = context;
       let movedMode: string | undefined;
       let originals: Map<string, string> | undefined;
-      if (move && moveVault) {
+      if (move && runMove) {
         const entries = await view.entries([...allowed]);
         if (!entries.has(move.path)) return failure(404, 'not_found');
         if (await git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', commit, '--', move.to)) {
@@ -352,7 +356,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
         }
         originals = notes;
         const attachments = await view.entries(attachmentPaths);
-        const result = await moveNotes(moveVault, notes, move, attachments, view);
+        const result = await runMove(notes, move, attachments, view);
         operations = [{ op: 'delete', path: move.path }, { op: 'create', path: move.to, text: result.get(move.to)! }];
         for (const [path, original] of notes) {
           if (path === move.path) continue;
@@ -535,14 +539,16 @@ fi
 
   function serialize<T>(run: () => Promise<T>) {
     const result = tail.then(run);
-    tail = result.then(() => {}, () => {});
+    tail = result.then(() => { }, () => { });
     return result;
   }
 
   function unavailable(error: unknown) {
-    if (error instanceof UnclearLink) return { status: 409, body: {
-      error: 'link_confirmation_required', question: `${error.path} の ${error.raw} はどこを参照しますか？`,
-    } };
+    if (error instanceof UnclearLink) return {
+      status: 409, body: {
+        error: 'link_confirmation_required', question: `${error.path} の ${error.raw} はどこを参照しますか？`,
+      }
+    };
     return failure(503, error instanceof NoteReadError ? 'shared_state_unavailable' : 'edit_unavailable');
   }
 

@@ -1,0 +1,272 @@
+import { posix } from 'node:path';
+import { Marked, type Token } from 'marked';
+import { safePath } from './git-notes.js';
+import { UnclearLink, type Move } from './move-links.js';
+
+type Link = { raw: string; start: number; end: number; wiki: boolean; offset?: number };
+const wikiLink = /^!?\[\[([^\[\]\r\n]+)\]\]/;
+const punctuation = /^[!-/:-@\[-`{-~]$/;
+const unescape = (path: string) => path.replace(/\\([!-/:-@\[-`{-~])/g, '$1');
+const destinationText = ({ raw, start, end }: Link) => raw.slice(start, end);
+const markdown = new Marked({ extensions: [
+  { name: 'obsidianComment', level: 'inline', start: source => source.indexOf('%%'),
+    tokenizer(source) {
+      const raw = /^%%[\s\S]*?%%/.exec(source)?.[0];
+      if (raw) return { type: 'obsidianComment', raw };
+    } },
+  { name: 'obsidianCommentBlock', level: 'block', start: source => source.indexOf('%%'),
+    tokenizer(source) {
+      const raw = /^ {0,3}%%[\s\S]*?%%[ \t]*(?:\n|$)/.exec(source)?.[0];
+      if (raw) return { type: 'obsidianCommentBlock', raw };
+    } },
+  { name: 'obsidianMath', level: 'inline', start: source => source.indexOf('$'),
+    tokenizer(source) {
+      const raw = /^(?:\$\$[\s\S]+?\$\$|\$[^$\n]+\$)/.exec(source)?.[0];
+      if (raw) return { type: 'obsidianMath', raw };
+    } },
+  { name: 'obsidianMathBlock', level: 'block', start: source => source.indexOf('$$'),
+    tokenizer(source) {
+      const raw = /^ {0,3}\$\$[\s\S]*?\$\$[ \t]*(?:\n|$)/.exec(source)?.[0];
+      if (raw) return { type: 'obsidianMathBlock', raw };
+    } },
+  { name: 'wikilink', level: 'inline', start: source => source.search(/!?\[\[/),
+    tokenizer(source) {
+      const raw = wikiLink.exec(source)?.[0];
+      if (raw) return { type: 'wikilink', raw };
+    } },
+] });
+
+function wikiDestination(raw: string): Link {
+  const path = wikiLink.exec(raw)![1]!.split(/#|\\?\|/, 1)[0]!;
+  const start = raw.indexOf('[[') + 2 + path.length - path.trimStart().length;
+  return { raw, start, end: start + path.trim().length, wiki: true };
+}
+
+function destination(token: Token): Link | undefined {
+  const { type, raw } = token;
+  if (type === 'wikilink') return wikiDestination(raw);
+  if (type !== 'def' && type !== 'link' && type !== 'image') return;
+  let i = type === 'def' ? (/^ {0,3}\[/.exec(raw)?.[0].length ?? -1)
+    : raw.startsWith('![') ? 2 : raw.startsWith('[') ? 1 : -1;
+  if (i < 0) return;
+  let depth = 1;
+  for (; i < raw.length; i++) {
+    if (raw[i] === '\\' && punctuation.test(raw[i + 1] ?? '')) i++;
+    else if (raw[i] === '[') depth++;
+    else if (raw[i] === ']' && --depth === 0) break;
+  }
+  if (raw[i + 1] !== (type === 'def' ? ':' : '(')) return;
+  i += 2;
+  while (i < raw.length && /\s/.test(raw[i]!)) i++;
+  const angle = raw[i] === '<';
+  const start = angle ? ++i : i;
+  let end: number | undefined;
+  for (; i < raw.length; i++) {
+    const char = raw[i]!;
+    if (char === '\\' && punctuation.test(raw[i + 1] ?? '')) i++;
+    else if (angle ? char === '>' : (!depth && char === ')') || /\s/.test(char)) break;
+    else if (!angle && char === '(') depth++;
+    else if (!angle && char === ')') depth--;
+    else if (char === '#') end ??= i;
+  }
+  if (unescape(raw.slice(start, i)) !== unescape(String(token.href))) return;
+  return { raw, start, end: end ?? i, wiki: false };
+}
+
+// Only grant edit spans in flat YAML whose scalar and comment boundaries are known.
+function frontmatterLinks(front: string): Link[] {
+  const links: Link[] = [];
+  const keys = new Set<string>();
+  let offset = 0;
+  for (const { 0: line } of front.matchAll(/[^\n]*\n/g)) {
+    const field = /^([\w-]+):[ \t]+(?:"([^"\\]*)"|'([^']*)'|([^"'\s#][^#\n]*?))?(?:[ \t]+#.*|[ \t]*)\n$/.exec(line);
+    if (field) {
+      const [, key, double, single, plain] = field;
+      if (keys.has(key!) || (plain !== undefined && /[\[\]{}:>|!&*"']/.test(plain))) return [];
+      keys.add(key!);
+      const raw = double ?? single;
+      if (raw && wikiLink.exec(raw)?.[0] === raw) {
+        links.push({ ...wikiDestination(raw), offset: offset + line.indexOf(raw) });
+      }
+    } else if (!/^[ \t]*(?:#.*)?\n$/.test(line)) return [];
+    offset += line.length;
+  }
+  return links;
+}
+
+function noteLinks(text: string) {
+  if (!text.includes('[')) return [];
+  // Marked normalizes line endings; translate its offsets back before comparing bytes.
+  const normalized = text.replace(/\r\n?/g, '\n');
+  const opener = /^\uFEFF?---[ \t]*\n/.exec(normalized);
+  const header = opener?.[0].length ?? 0;
+  const close = header ? /^(?:---|\.\.\.)[ \t]*(?:\n|$)/m.exec(normalized.slice(header)) : null;
+  const body = close ? header + close.index + close[0].length : 0;
+  const links = close ? frontmatterLinks(normalized.slice(header, header + close.index)) : [];
+  for (const link of links) link.offset! += header;
+  const source = normalized.slice(body);
+  const opaque = source.matchAll(/%%[\s\S]*?(?:%%|$)|\$\$[\s\S]*?(?:\$\$|$)/g);
+  let region = opaque.next().value;
+  let cursor = body;
+  for (const block of markdown.lexer(source)) {
+    const byRaw = new Map<string, Link[]>();
+    let opaqueBlock = false;
+    markdown.walkTokens([block], token => {
+      if (token.type === 'html' || token.type === 'table') opaqueBlock = true;
+      const link = destination(token);
+      if (!link) return;
+      links.push(link);
+      if (link.raw.includes('\n')) return;
+      const group = byRaw.get(link.raw);
+      if (group) group.push(link);
+      else byRaw.set(link.raw, [link]);
+    });
+    if (cursor < 0 || !normalized.startsWith(block.raw, cursor)) {
+      cursor = -1;
+      continue;
+    }
+    // Nested Markdown tokens have no source offsets. Use occurrences only if every
+    // occurrence in the block is accounted for (including lookalikes in code or comments).
+    const blockEnd = cursor + block.raw.length;
+    while (region && body + region.index < blockEnd) {
+      const start = body + region.index;
+      const end = start + region[0].length;
+      // An Obsidian delimiter can cross Markdown block boundaries.
+      if (end > cursor && (start < cursor || end > blockEnd)) opaqueBlock = true;
+      if (end > blockEnd) break;
+      region = opaque.next().value;
+    }
+    if (!opaqueBlock) for (const [raw, group] of byRaw) {
+      let at = block.raw.indexOf(raw);
+      for (const link of group) {
+        if (at < 0) break;
+        link.offset = cursor + at;
+        at = block.raw.indexOf(raw, at + 1);
+      }
+      if (at >= 0 || group.at(-1)?.offset === undefined) {
+        for (const link of group) delete link.offset;
+      }
+    }
+    cursor += block.raw.length;
+  }
+  if (text.length !== normalized.length) {
+    const pairs = Array.from(text.matchAll(/\r\n/g), (match, i) => match.index - i);
+    const translate = (index: number) => {
+      let lo = 0, hi = pairs.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (pairs[mid]! < index) lo = mid + 1;
+        else hi = mid;
+      }
+      return index + lo;
+    };
+    for (const link of links) if (link.offset !== undefined) {
+      if (translate(link.offset + link.raw.length) - translate(link.offset) !== link.raw.length) delete link.offset;
+      else link.offset = translate(link.offset);
+    }
+  }
+  return links;
+}
+
+const fold = (text: string) => text.normalize('NFC').toLowerCase();
+type Index = { names: Map<string, Set<string>>; exact: Map<string, Set<string>> };
+
+function indexPaths(notes: ReadonlyMap<string, string>, attachments: ReadonlySet<string>): Index {
+  const names = new Map<string, Set<string>>();
+  const exact = new Map<string, Set<string>>();
+  function add(index: Map<string, Set<string>>, name: string, path: string) {
+    const key = fold(name);
+    const paths = index.get(key);
+    if (paths) paths.add(path);
+    else index.set(key, new Set([path]));
+  }
+  for (const paths of [notes.keys(), attachments.keys()]) for (const path of paths) {
+    add(exact, path, path);
+    add(names, posix.basename(path), path);
+    if (notes.has(path)) {
+      const stem = path.replace(/\.md$/i, '');
+      add(exact, stem, path);
+      add(names, posix.basename(stem), path);
+    }
+  }
+  return { names, exact };
+}
+
+const empty: ReadonlySet<string> = new Set();
+
+function targets(link: Link, source: string, { names, exact }: Index) {
+  const raw = destinationText(link);
+  let path = link.wiki ? raw : unescape(raw);
+  if (!path) return link.raw[link.end] === '#' ? new Set([source]) : empty;
+  // Check external syntax both before and after decoding; never authorize URL changes.
+  const unsafe = /[\\:\x00-\x1f\x7f?]|^\/\/|&(?:#|[\w]+;)/;
+  if (unsafe.test(path)) return empty;
+  if (!link.wiki) {
+    if (/%(?:2e|2f|5c)/i.test(path)) return empty;
+    try { path = decodeURIComponent(path); } catch { return empty; }
+  }
+  if (unsafe.test(path) || /[<>\[\]|]/.test(path)) return empty;
+  const relativePath = /^(?:\.\/|(?:\.\.\/)+)/.exec(path);
+  const tail = relativePath ? path.slice(relativePath[0].length) : path.replace(/^\//, '');
+  if (tail.split('/').some(part => !part || part === '.' || part === '..')) return empty;
+  if (path.startsWith('/')) return exact.get(fold(tail)) ?? empty;
+  const relative = fold(posix.join(posix.dirname(source), path));
+  if (relativePath) return exact.get(relative) ?? empty;
+  if (!path.includes('/')) return names.get(fold(path)) ?? empty;
+  const rooted = exact.get(fold(path));
+  if (link.wiki) return rooted ?? empty;
+  const local = exact.get(relative);
+  return rooted && local && rooted !== local ? new Set([...rooted, ...local]) : rooted ?? local ?? empty;
+}
+
+export function verifyMove(notes: ReadonlyMap<string, string>, result: ReadonlyMap<string, string>,
+  { path: from, to }: Move, attachments: ReadonlySet<string>): void {
+  const unexpected = () => new Error('Unverified change in isolated Obsidian move');
+  if (!safePath(from) || !safePath(to) || !notes.has(from) || notes.size !== result.size
+    || attachments.has(to) || (from !== to && (notes.has(to) || result.has(from)))) throw unexpected();
+  const before = indexPaths(notes, attachments);
+  const after = indexPaths(result, attachments);
+  for (const [source, text] of notes) {
+    const path = source === from ? to : source;
+    const updated = result.get(path);
+    if (typeof updated !== 'string' || (from === to && text !== updated)) throw unexpected();
+    const oldLinks = noteLinks(text);
+    const newLinks = text === updated ? oldLinks : noteLinks(updated);
+    if (oldLinks.length !== newLinks.length) throw unexpected();
+    const edits: { old: number; new: number; oldLength: number; newLength: number }[] = [];
+    for (let i = 0; i < oldLinks.length; i++) {
+      const old = oldLinks[i]!;
+      const next = newLinks[i]!;
+      const oldTargets = targets(old, source, before);
+      const newTargets = targets(next, path, after);
+      const changed = destinationText(old) !== destinationText(next);
+      if (oldTargets.size > 1 || newTargets.size > 1) {
+        if (changed || source !== path || oldTargets.has(from) || newTargets.has(to)
+          || oldTargets.size !== newTargets.size || [...oldTargets].some(target => !newTargets.has(target))) {
+          throw new UnclearLink(source, old.raw);
+        }
+        continue;
+      }
+      const target = oldTargets.has(from) ? to : oldTargets.values().next().value;
+      if (target === undefined ? newTargets.size !== 0 : !newTargets.has(target)) throw unexpected();
+      if (!changed) continue;
+      if (target === undefined || old.offset === undefined || next.offset === undefined || old.wiki !== next.wiki) {
+        throw unexpected();
+      }
+      const still = targets(old, path, after);
+      if (target !== to && still.size === 1 && still.has(target)) throw unexpected();
+      edits.push({ old: old.offset + old.start, new: next.offset + next.start,
+        oldLength: old.end - old.start, newLength: next.end - next.start });
+    }
+    if (text === updated) continue;
+    edits.sort((a, b) => a.old - b.old);
+    let oldEnd = 0, newEnd = 0;
+    for (const edit of edits) {
+      if (edit.old < oldEnd || edit.new - newEnd !== edit.old - oldEnd
+        || !updated.startsWith(text.slice(oldEnd, edit.old), newEnd)) throw unexpected();
+      oldEnd = edit.old + edit.oldLength;
+      newEnd = edit.new + edit.newLength;
+    }
+    if (text.length - oldEnd !== updated.length - newEnd || !updated.startsWith(text.slice(oldEnd), newEnd)) throw unexpected();
+  }
+}

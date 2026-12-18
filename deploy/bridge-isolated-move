@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+if [ "$#" -ne 0 ]; then
+    printf '%s\n' 'bridge-isolated-move accepts no arguments' >&2
+    exit 64
+fi
+exec /usr/bin/sudo -n -u root -- /usr/local/libexec/bridge-isolated-move

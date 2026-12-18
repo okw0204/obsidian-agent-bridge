@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+umask 077
+mkdir -p "$HOME/.config/obsidian" /tmp/Demo/.obsidian
+printf '%s\n' '{"vaults":{"0123456789abcdef":{"path":"/tmp/Demo","ts":1,"open":true}},"cli":true,"updateDisabled":true}' \
+    > "$HOME/.config/obsidian/obsidian.json"
+printf '%s\n' '{"alwaysUpdateLinks":true}' > /tmp/Demo/.obsidian/app.json
+printf '%s\n' '[]' > /tmp/Demo/.obsidian/community-plugins.json
+printf '%s\n' '["file-explorer","backlink","outgoing-link"]' > /tmp/Demo/.obsidian/core-plugins.json
+
+/opt/Obsidian/obsidian --disable-gpu </dev/null >/tmp/obsidian.log 2>&1 &
+desktop=$!
+tries=60
+while [ "$tries" -gt 0 ] && kill -0 "$desktop" 2>/dev/null; do
+    if status=$(timeout --kill-after=1s 1s obsidian vault=Demo eval 'code=app.vault.getName()' </dev/null 2>/dev/null) \
+        && printf '%s\n' "$status" | grep -Fxq '=> Demo'; then
+        exec node dist/isolated-worker.js
+    fi
+    tries=$((tries - 1))
+    sleep .1
+done
+printf '%s\n' 'Obsidian CLI did not become ready' >&2
+exit 1

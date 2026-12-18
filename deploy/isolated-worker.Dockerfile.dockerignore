@@ -1,0 +1,9 @@
+**
+!bridge/
+!bridge/package.json
+!bridge/package-lock.json
+!bridge/tsconfig.json
+!bridge/src/
+!bridge/src/**
+!deploy/
+!deploy/isolated-worker-start

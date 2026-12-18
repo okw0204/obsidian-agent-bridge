@@ -1,6 +1,6 @@
 [Unit]
 Description=Obsidian Bridge reader
-Wants=bridge-api.service bridge-desktop.service bridge-tunnel.service
+Wants=bridge-api.service bridge-tunnel.service
 
 [Install]
 WantedBy=multi-user.target

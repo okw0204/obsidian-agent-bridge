@@ -1,0 +1,14 @@
+[Unit]
+Description=Read-only Muse and ChatGPT Bridge
+PartOf=bridge-reader.target
+Requires=bridge-api.socket
+
+[Service]
+User=bridge-api
+UMask=0077
+EnvironmentFile=/etc/bridge/public.env
+EnvironmentFile=/etc/bridge/reader.env
+ExecStart=/usr/bin/env node /opt/obsidian-agent-bridge/bridge/dist/main.js public-reader
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes

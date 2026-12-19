@@ -1,0 +1,59 @@
+#!/bin/sh
+set -eu
+umask 077
+
+fail() {
+    printf 'bridge-isolated-move: %s\n' "$1" >&2
+    exit 1
+}
+[ "$#" -eq 0 ] || fail 'no arguments allowed'
+cd /
+
+docker_with_timeout() {
+    limit=$1
+    shift
+    /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/timeout --kill-after=2s "$limit" \
+        /usr/bin/docker --config /etc/bridge/docker-cli --host unix:///var/run/docker.sock "$@"
+}
+
+# Only one worker's memory budget may be in use at a time.
+exec 9>/run/bridge-isolated-move.lock
+/usr/bin/flock -n 9 || fail 'another move is running'
+
+info=$(docker_with_timeout 5s info --format '{{.ServerVersion}} {{.MemoryLimit}} {{.SwapLimit}} {{.CPUCfsQuota}} {{.PidsLimit}}{{range .SecurityOptions}} {{.}}{{end}}' </dev/null)
+case "$info" in
+    '28.1.1 true true true true '*) sha=5c355abd195e0e6fb5dda3a35a298e1cf2d5b1dd517df4d6771795e8bdeac146 ;;
+    '29.1.3 true true true true '*) sha=86d36d413cf445a954f497541f496d3afd1501acf2ccffdcadcf2c10f732e1c0 ;;
+    *) fail 'Docker version or required resource limits unsupported' ;;
+esac
+case " $info " in *' name=apparmor '*) ;; *) fail 'AppArmor unavailable' ;; esac
+case " $info " in *' name=seccomp,'*) ;; *) fail 'seccomp unavailable' ;; esac
+profile=/etc/bridge/isolated-worker-seccomp.json
+printf '%s  %s\n' "$sha" "$profile" | /usr/bin/sha256sum --check --status \
+    || fail 'install the generated seccomp profile for this Docker version'
+
+read -r image < /etc/bridge/isolated-worker.id || fail 'missing worker image ID'
+printf '%s\n' "$image" | /usr/bin/grep -Eq '^sha256:[0-9a-f]{64}$' || fail 'invalid worker image ID'
+
+name=bridge-move-$(/usr/bin/cat /proc/sys/kernel/random/uuid)
+cleanup() {
+    docker_with_timeout 5s rm --force "$name" </dev/null >/dev/null 2>&1 || :
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# The shell's background command would otherwise get /dev/null as stdin.
+exec 3<&0
+docker_with_timeout 100s run --rm --init --interactive --pull never \
+    --name "$name" --label bridge.isolated-worker=1 \
+    --user 1000:1000 --read-only --network none --ipc private --log-driver none \
+    --cap-drop ALL --security-opt no-new-privileges --security-opt apparmor=docker-default \
+    --security-opt "seccomp=$profile" --ulimit core=0:0 \
+    --memory 1152m --memory-swap 1152m --cpus 1 --pids-limit 256 --shm-size 128m \
+    --tmpfs /tmp:rw,nosuid,nodev,noexec,size=300m,mode=1777 \
+    "$image" 0<&3 3<&- &
+job=$!
+exec 3<&-
+wait "$job"

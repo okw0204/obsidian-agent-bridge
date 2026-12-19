@@ -5,6 +5,7 @@ import { gitNotes, MAX_LINK_SOURCE_BYTES, MAX_READ_BYTES, NoteReadError, safePat
 import { mountChatGPT, type ChatGPTConfig } from './chatgpt.js';
 import { relatedPaths } from './note-links.js';
 import { noteEdits } from './note-edits.js';
+import type { isolatedMove } from './isolated-move.js';
 import { mountOwner } from './owner.js';
 import type { OwnerConfig } from './owner-login.js';
 import { attachmentType, readAttachmentImage } from './attachments.js';
@@ -13,7 +14,7 @@ export interface ReadConfig {
   repo: string;
   branch: string;
   allowedPaths: readonly string[];
-  moveVault?: string;
+  runMove?: typeof isolatedMove;
   allowedAttachments?: readonly string[];
   museToken: string;
   museWriteToken?: string;
@@ -48,7 +49,7 @@ export function createApp(config: ReadConfig) {
   const key = tokenHash(config.museToken);
   const writeKey = config.museWriteToken === undefined ? undefined : tokenHash(config.museWriteToken);
   const snapshot = gitNotes(config.repo, config.branch);
-  const edits = noteEdits(config.repo, config.branch, allowed, snapshot, config.moveVault, [...attachments]);
+  const edits = noteEdits(config.repo, config.branch, allowed, snapshot, config.runMove, [...attachments]);
   const app = express();
   app.disable('x-powered-by');
   app.disable('etag');

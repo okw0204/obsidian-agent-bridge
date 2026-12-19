@@ -29,7 +29,6 @@ const snapshotCode = `async expected => {
   const vault = fs.realpathSync(app.vault.adapter.getBasePath());
   const pending = () => JSON.stringify({ vault, ready: false, notes: [] });
   if (vault !== expected) return pending();
-  const { parseLinktext, resolveSubpath } = require('obsidian');
   const metadata = app.metadataCache;
   const files = new Map();
   for (const file of app.vault.getMarkdownFiles()) {
@@ -52,13 +51,16 @@ const snapshotCode = `async expected => {
     const links = [];
     function add(reference, start, end) {
       if (reference.link.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(reference.link)) return;
-      const { path: linkpath, subpath } = parseLinktext(reference.link);
+      const linkpath = reference.link.split('#', 1)[0];
+      const subpath = reference.link.slice(linkpath.length);
       const dest = linkpath ? metadata.getFirstLinkpathDest(linkpath, name) : file;
       const target = dest ? dest.path : null;
       const destCache = dest && files.get(dest.path)?.cache;
       let fragment = subpath;
       try { fragment = decodeURIComponent(subpath); } catch {}
-      const valid = !subpath || !!(destCache && resolveSubpath(destCache, fragment));
+      const valid = !subpath || (fragment.startsWith('#^')
+        ? !!destCache?.blocks && Object.hasOwn(destCache.blocks, fragment.slice(2))
+        : !!destCache?.headings?.some(h => h.heading === fragment.slice(1)));
       links.push({ start, end, raw: reference.original, target, fragment, valid });
     }
     for (const reference of [...(cache.links || []), ...(cache.embeds || [])]) {
@@ -115,7 +117,7 @@ const statIfPresent = (path: string) => lstat(path).catch(error => { if (!missin
 const unsafe = () => new Error('作業用 Vault の安全性を確認できません');
 
 export async function moveNotes(vault: string, notes: Map<string, string>, move: Move,
-  attachments: ReadonlyMap<string, string>, view: NoteSnapshot): Promise<Map<string, string>> {
+  attachments: ReadonlyMap<string, string>, view: Pick<NoteSnapshot, 'copyBlob'>): Promise<Map<string, string>> {
   const { path: from, to } = move;
   const name = basename(vault);
   if (!isAbsolute(vault) || !name || /[\\=\x00-\x1f\x7f]/.test(name) || !notes.has(from) || notes.has(to)
@@ -199,7 +201,7 @@ export async function moveNotes(vault: string, notes: Map<string, string>, move:
         for (const [path, { text, links }] of indexed) {
           if (text !== await readOwned(path) || (expected && text !== expected.get(path)) || links.some(link =>
             link.end <= link.start || link.end > text.length || link.raw !== text.slice(link.start, link.end)
-              || (link.target !== null && !paths.has(link.target) && !staged.has(link.target)))) {
+            || (link.target !== null && !paths.has(link.target) && !staged.has(link.target)))) {
             consistent = false;
             break;
           }

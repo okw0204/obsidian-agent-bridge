@@ -58,9 +58,7 @@ export function oauthStore(file: string) {
 function loadStore(db: DatabaseSync) {
   const secrets = db.prepare('SELECT jwk, cookie FROM secrets WHERE id=1').get();
   if (!secrets || !/^[a-f0-9]{64}$/.test(String(secrets.cookie))
-    || db.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok'
-    || db.prepare(`SELECT 1 FROM records WHERE NOT json_valid(payload) OR json_type(payload) != 'object'
-      OR model = '' OR id = '' OR typeof(expires) NOT IN ('integer','null') LIMIT 1`).get()) {
+    || db.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok') {
     throw new RecoveryError('OAuth');
   }
   const jwk = JSON.parse(String(secrets.jwk));
@@ -68,6 +66,21 @@ function loadStore(db: DatabaseSync) {
   createPrivateKey({ key: jwk, format: 'jwk' });
   for (const { client } of db.prepare('SELECT client FROM revoked').iterate()) {
     if (!validClientId(client)) throw new RecoveryError('OAuth');
+  }
+  // Dynamic client registrations use OAuth metadata; other models store their own kind and jti.
+  for (const { model, id, payload, expires } of db.prepare('SELECT model, id, payload, expires FROM records').iterate()) {
+    if (!model || !id || typeof payload !== 'string' || (expires !== null && !Number.isSafeInteger(expires))) {
+      throw new RecoveryError('OAuth');
+    }
+    const record = JSON.parse(payload);
+    if (model === 'Client') {
+      if (!validClientId(id) || record.client_id !== id || record.token_endpoint_auth_method !== 'none'
+        || !Array.isArray(record.redirect_uris) || record.redirect_uris.length !== 1
+        || typeof record.redirect_uris[0] !== 'string') throw new RecoveryError('OAuth');
+    } else if (record.kind !== model || record.jti !== id ||
+      ((model === 'AccessToken' || model === 'RefreshToken' || model === 'AuthorizationCode') && !validClientId(record.clientId))) {
+      throw new RecoveryError('OAuth');
+    }
   }
   const revoked = db.prepare('SELECT 1 FROM revoked WHERE client=?');
   const isRevoked = (client: string) => !!revoked.get(client);

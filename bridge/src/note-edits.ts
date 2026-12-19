@@ -143,7 +143,7 @@ export async function noteEdits(repo: string, branch: string, allowed: ReadonlyS
     const info = metadata.parse(JSON.parse(message!));
     const paths = await changedPaths(base!, candidate);
     if (info.branch !== branch || !paths.length) throw new Error('変更案と現在の共有設定が一致しません');
-    return { base: base!, info: { ...info, requestId: info.requestId ?? info.id }, paths };
+    return { base: base!, recordedRequestId: info.requestId, info: { ...info, requestId: info.requestId ?? info.id }, paths };
   }
 
   async function history(tip: string) {
@@ -256,7 +256,7 @@ export async function noteEdits(repo: string, branch: string, allowed: ReadonlyS
   }
 
   async function visibleDraft(candidate: string) {
-    const { base, info, paths } = await readDraft(candidate);
+    const { base, info, paths, recordedRequestId } = await readDraft(candidate);
     const first = await resolveRef(originalRef(candidate));
     if (!first && (info.conflicted || info.reasons.includes(conflict) || info.reasons.includes(withdrawn))) {
       throw new RecoveryError('編集');
@@ -264,7 +264,9 @@ export async function noteEdits(repo: string, branch: string, allowed: ReadonlyS
     let original;
     if (first) {
       const draft = await readDraft(first);
-      if (first === candidate) throw new RecoveryError('編集');
+      if (first === candidate || (recordedRequestId && draft.recordedRequestId && recordedRequestId !== draft.recordedRequestId)) {
+        throw new RecoveryError('編集');
+      }
       original = { candidate: first, paths: [...targets(draft.paths, draft.info.merges)] };
     }
     if (!visiblePaths(paths, info.merges) || original?.paths.some(path => !allowed.has(path))) {
@@ -611,6 +613,8 @@ fi
     const [pending, approved, attempt, published] = await Promise.all(
       [pendingRef, receiptRef, attemptRef, publishedRef].map(resolveRef)
     );
+    // finish() records publication before approval and removes the pending ref last.
+    if (pending && pending === approved && published !== pending) throw new RecoveryError('編集');
     if (pending) await visibleDraft(pending);
     for (const commit of new Set([approved, attempt, published])) {
       if (!commit) continue;

@@ -67,6 +67,7 @@ function loadStore(db: DatabaseSync) {
   for (const { client } of db.prepare('SELECT client FROM revoked').iterate()) {
     if (!validClientId(client)) throw new RecoveryError('OAuth');
   }
+  const registered = db.prepare("SELECT 1 FROM records WHERE model='Client' AND id=? AND expires IS NULL");
   // Dynamic client registrations use OAuth metadata; other models store their own kind and jti.
   for (const { model, id, payload, expires } of db.prepare('SELECT model, id, payload, expires FROM records').iterate()) {
     if (!model || !id || typeof payload !== 'string' || (expires !== null && !Number.isSafeInteger(expires))) {
@@ -77,9 +78,11 @@ function loadStore(db: DatabaseSync) {
       if (!validClientId(id) || record.client_id !== id || record.token_endpoint_auth_method !== 'none'
         || !Array.isArray(record.redirect_uris) || record.redirect_uris.length !== 1
         || typeof record.redirect_uris[0] !== 'string') throw new RecoveryError('OAuth');
-    } else if (record.kind !== model || record.jti !== id ||
-      ((model === 'AccessToken' || model === 'RefreshToken' || model === 'AuthorizationCode') && !validClientId(record.clientId))) {
-      throw new RecoveryError('OAuth');
+      continue;
+    }
+    if (record.kind !== model || record.jti !== id) throw new RecoveryError('OAuth');
+    if (model === 'AccessToken' || model === 'RefreshToken' || model === 'AuthorizationCode') {
+      if (!validClientId(record.clientId) || !registered.get(record.clientId)) throw new RecoveryError('OAuth');
     }
   }
   const revoked = db.prepare('SELECT 1 FROM revoked WHERE client=?');

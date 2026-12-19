@@ -145,7 +145,8 @@ test('Startup and revocation never recreate missing or damaged OAuth state', asy
   for (const damage of ['', 'private marker', 'DELETE FROM secrets', 'DROP TABLE revoked',
     "INSERT INTO revoked VALUES ('')", "INSERT INTO records VALUES ('Client','id','private marker',NULL)",
     "INSERT INTO records VALUES ('Client','id','{}',NULL)",
-    `INSERT INTO records VALUES ('AccessToken','read','{"kind":"AccessToken","jti":"write","clientId":"user"}',1)`]) {
+    `INSERT INTO records VALUES ('AccessToken','read','{"kind":"AccessToken","jti":"write","clientId":"user"}',1)`,
+    `INSERT INTO records VALUES ('AccessToken','read','{"kind":"AccessToken","jti":"read","clientId":"lost"}',4102444800000)`]) {
     await writeFile(database, intact);
     if (damage === '' || damage === 'private marker') await writeFile(database, damage);
     else {
@@ -1071,7 +1072,7 @@ test('Offline restart keeps the proposal, but a broken pending ref stops startup
   assert.equal(remoteHead(), initialCommit);
 });
 
-for (const damage of ['missing', 'unrelated']) test(`A resolution stops startup with a ${damage} original proposal`, async t => {
+for (const damage of ['missing', 'unrelated']) test(`Startup refuses a resolution when the original proposal is ${damage}`, async t => {
   const { edit, initialCommit, get, publish, restart, serviceGit, remoteHead } = await fixture(t, false, [], undefined, true);
   const other = await edit(initialCommit, [{ op: 'append', path: relatedPath, text: 'other' }]);
   await edit(other.body.commit, [{ op: 'delete', path: livePath }]);
@@ -1094,6 +1095,17 @@ test('An unpublished proposal cannot also be the last approved publication', asy
   serviceGit('update-ref', `refs/bridge/last-approved/${branch}`, (await get('/api/proposal')).body.candidate);
   await assert.rejects(restart(), /編集.*復旧/);
   assert.equal(remoteHead(), commit);
+});
+
+test('Losing the receipt for an approved publication stops startup without replaying it', async t => {
+  const { edit, initialCommit, restart, serviceGit, remoteHead, baseUrl } = await fixture(t, false, [], undefined, true);
+  await edit(initialCommit, [{ op: 'delete', path: livePath }]);
+  const owner = await ownerLogin(t, baseUrl);
+  assert.equal((await owner.decide((await owner.open()).ticket, 'approve')).status, 200);
+  const published = remoteHead();
+  serviceGit('update-ref', '-d', `refs/bridge/last-approved/${branch}`);
+  await assert.rejects(restart(), /編集.*復旧/);
+  assert.equal(remoteHead(), published);
 });
 
 for (const ref of ['last-published', 'last-approved', 'approval-attempt']) {

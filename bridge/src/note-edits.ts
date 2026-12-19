@@ -620,6 +620,9 @@ fi
       if (!commit) continue;
       const { info } = await readDraft(commit);
       if ((commit === approved || commit === attempt) && !info.reasons.length) throw new RecoveryError('編集');
+      if (commit === published && commit !== pending && info.reasons.length && commit !== approved) {
+        throw new RecoveryError('編集');
+      }
     }
     const request = await reconcileJournal(true);
     if (request === 'damaged') throw new RecoveryError('編集');

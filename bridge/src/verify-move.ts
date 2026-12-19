@@ -115,8 +115,8 @@ function noteLinks(text: string) {
   const links = close ? frontmatterLinks(normalized.slice(header, header + close.index)) : [];
   for (const link of links) link.offset! += header;
   const source = normalized.slice(body);
-  const opaque = source.matchAll(/%%[\s\S]*?(?:%%|$)|\$\$[\s\S]*?(?:\$\$|$)/g);
-  let region = opaque.next().value;
+  const opaque = /%%[\s\S]*?(?:%%|$)|\$\$[\s\S]*?(?:\$\$|$)/g;
+  let region = opaque.exec(source);
   let cursor = body;
   for (const block of markdown.lexer(source)) {
     const byRaw = new Map<string, Link[]>();
@@ -133,7 +133,7 @@ function noteLinks(text: string) {
     const inline: [Link, number][] = [];
     let opaqueBlock = false;
     markdown.walkTokens([block], token => {
-      if (token.type === 'html' || token.type === 'table') opaqueBlock = true;
+      if (token.type === 'html' || (token.type === 'table' && token.raw.includes('\\|'))) opaqueBlock = true;
       const link = destination(token);
       if (!link) return;
       links.push(link);
@@ -157,10 +157,15 @@ function noteLinks(text: string) {
     while (region && body + region.index < blockEnd) {
       const start = body + region.index;
       const end = start + region[0].length;
+      if (block.type === 'code' && start >= cursor) {
+        opaque.lastIndex = blockEnd - body;
+        region = opaque.exec(source);
+        break;
+      }
       // An Obsidian delimiter can cross Markdown block boundaries.
       if (end > cursor && (start < cursor || end > blockEnd)) opaqueBlock = true;
       if (end > blockEnd) break;
-      region = opaque.next().value;
+      region = opaque.exec(source);
     }
     if (!opaqueBlock) for (const [link, start] of inline) link.offset = cursor + start;
     if (!opaqueBlock) for (const [raw, group] of byRaw) {
@@ -229,7 +234,7 @@ function targets(link: Link, source: string, { names, exact }: Index) {
   const unsafe = /[\\:\x00-\x1f\x7f?]|^\/\/|&(?:#|[\w]+;)/;
   if (unsafe.test(path)) return empty;
   if (!link.wiki) {
-    if (/%(?:2e|2f|5c)/i.test(path)) return empty;
+    if (/%(?:2f|5c)/i.test(path) || /(?:^|\/)(?:%2e(?:%2e|\.)?|\.%2e)(?:\/|$)/i.test(path)) return empty;
     try { path = decodeURIComponent(path); } catch { return empty; }
   }
   if (unsafe.test(path) || /[<>\[\]|]/.test(path)) return empty;
@@ -250,13 +255,13 @@ export function verifyMove(notes: ReadonlyMap<string, string>, result: ReadonlyM
   { path: from, to }: Move, attachments: ReadonlySet<string>): void {
   const unexpected = () => new Error('Unverified change in isolated Obsidian move');
   if (!safePath(from) || !safePath(to) || !notes.has(from) || notes.size !== result.size
-    || attachments.has(to) || (from !== to && (notes.has(to) || result.has(from)))) throw unexpected();
+    || attachments.has(to) || notes.has(to) || result.has(from)) throw unexpected();
   const before = indexPaths(notes, attachments);
   const after = indexPaths(result, attachments);
   for (const [source, text] of notes) {
     const path = source === from ? to : source;
     const updated = result.get(path);
-    if (typeof updated !== 'string' || (from === to && text !== updated)) throw unexpected();
+    if (typeof updated !== 'string') throw unexpected();
     const oldLinks = noteLinks(text);
     const newLinks = text === updated ? oldLinks : noteLinks(updated);
     if (oldLinks.length !== newLinks.length) throw unexpected();
@@ -275,6 +280,7 @@ export function verifyMove(notes: ReadonlyMap<string, string>, result: ReadonlyM
         continue;
       }
       const target = oldTargets.has(from) ? to : oldTargets.values().next().value;
+      if (!changed && target === undefined && newTargets.size) throw new UnclearLink(source, old.raw);
       if (target === undefined ? newTargets.size !== 0 : !newTargets.has(target)) throw unexpected();
       if (!changed) continue;
       if (target === undefined || old.wiki !== next.wiki) throw unexpected();

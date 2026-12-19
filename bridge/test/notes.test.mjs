@@ -402,7 +402,8 @@ test('Official Obsidian CLI preserves references through REST and Git',
     await publish(shadow, initialText);
     const front = '---\nrelated: "[[Future]]" # [[Future]]\n---\n';
     await publish(livePath, front + '# Title\n本文 ^id\n\n![image](./pixel.png)');
-    const commit = await publish(relatedPath, '[[Notes/共有🚲#^id]]\n\n[Read][id]\n\n[id]: ../Notes/共有🚲.md#Title');
+    const commit = await publish(relatedPath,
+      '---\nrelated: ["[[Notes/共有🚲]]"]\n---\n[[Notes/共有🚲#^id]]\n\n[Read][id]\n\n[id]: ../Notes/共有🚲.md#Title');
     const result = await edit(commit, [{ op: 'move', path: livePath, to }]);
     assert.equal(result.status, 200, JSON.stringify(result.body));
     const moved = remoteGit('show', `${branch}:${to}`);
@@ -412,7 +413,9 @@ test('Official Obsidian CLI preserves references through REST and Git',
     // A unique basename is also a valid Obsidian destination.
     const resolved = image === 'pixel.png' ? imagePath : image.startsWith('.') ? join(dirname(to), image) : image;
     assert.equal(resolved, imagePath);
-    assert.match(remoteGit('show', `${branch}:${relatedPath}`), /Renamed.*#\^id[\s\S]*Renamed.*#Title/);
+    const updated = remoteGit('show', `${branch}:${relatedPath}`);
+    assert.match(updated, /^---\nrelated: \["\[\[[^\n]*Renamed\]\]"\]\n---\n/);
+    assert.match(updated, /Renamed.*#\^id[\s\S]*Renamed.*#Title/);
   });
 
 test('An isolated worker cannot publish unrelated content by reporting a successful move', async t => {

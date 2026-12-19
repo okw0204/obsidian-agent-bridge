@@ -28,6 +28,13 @@ test('A move preserves wikilink aliases, fragments, Markdown titles, and nested 
   const oldMoved = '# Heading\nText ^id\n\n[![image](./image.png)](https://example.com) [[#^id]]';
   verify(oldText, newText, oldMoved, oldMoved.replace('./image.png', '../../Notes/image.png'));
   verify(oldText, newText, oldMoved, oldMoved.replace('./image.png', 'image.png'));
+  for (const context of ['| Note |\n| --- |\n| [[Notes/Old]] |', '```\n$$\n```\n\n[[Notes/Old]]',
+    '```\n%%\n```\n\n[[Notes/Old]]', '[link](../Notes/Old%2Emd)']) {
+    const next = context.replace('Notes/Old', context.startsWith('[')
+      ? 'Archive/Nested/New%20name' : 'Archive/Nested/New name');
+    assert.throws(() => verify(context, context));
+    verify(context, next);
+  }
 });
 
 test('Properties and lists must follow the moved note without changing comments', () => {
@@ -47,6 +54,8 @@ test('A move can pin a formerly unique shorthand if the new filename introduces 
     [['Inbox/New name.md', '# Other']]), UnclearLink);
   assert.throws(() => verify('[[Old]]', '[[Archive/Nested/New name]]', undefined, undefined,
     [['Archive/Old.md', '# Other']]), UnclearLink);
+  assert.throws(() => verify('', '', '[[./Missing]]', '[[./Missing]]',
+    [['Archive/Nested/Missing.md', '# Existing']]), UnclearLink);
 });
 
 test('The result must contain exactly the requested rename', () => {

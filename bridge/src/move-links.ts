@@ -1,4 +1,5 @@
 import { posix } from 'node:path';
+import { parse } from 'yaml';
 
 type Link = { start: number; end: number; raw: string; target: string | null; fragment: string; valid: boolean };
 export type Snapshot = Map<string, { text: string; links: Link[] }>;
@@ -117,6 +118,24 @@ function spanMatches(text: string, { start, end, raw }: Link, offset: number) {
     && raw.length > 0 && text.startsWith(raw, start);
 }
 
+// Obsidian may expand a flow list into a block list when updating Properties.
+// Compare the values after substituting the CLI links, but retain the original YAML.
+const front = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?\n)?---[ \t]*(?:\r?\n|$)/;
+function reformattedProperties(original: RegExpExecArray, links: Link[], updated: Link[], result: RegExpExecArray) {
+  const parts: string[] = [];
+  let offset = 0;
+  for (const [i, link] of links.entries()) {
+    if (link.start >= original[0].length) break;
+    parts.push(original[0].slice(offset, link.start), updated[i]!.raw);
+    offset = link.end;
+  }
+  if (!offset) return false;
+  parts.push(original[0].slice(offset));
+  const values = (yaml: string) => JSON.stringify(parse(yaml, { schema: 'failsafe', maxAliasCount: 0 }));
+  const candidate = front.exec(parts.join(''));
+  return candidate !== null && values(candidate[1] ?? '') === values(result[1] ?? '');
+}
+
 // Pass the original snapshot again after writing the returned texts and rereading Obsidian.
 export function repair(before: Snapshot, after: Snapshot, move: Move, attachments: ReadonlySet<string>): Map<string, string> {
   const { path: from, to } = move;
@@ -134,30 +153,42 @@ export function repair(before: Snapshot, after: Snapshot, move: Move, attachment
     let copyFrom = 0;
     let parts: string[] | undefined;
     const sameText = note.text === current.text;
+    const original = sameText ? null : front.exec(note.text);
+    const result = sameText ? null : front.exec(current.text);
+    const oldBody = original?.[0].length ?? 0;
+    const newBody = result?.[0].length ?? 0;
+    let reformat = false;
+    function checkGap(oldStart: number, newStart: number) {
+      if (sameText && oldStart === newStart && oldEnd === newEnd) return;
+      if (note.text.slice(oldEnd, oldStart) === current!.text.slice(newEnd, newStart)) return;
+      if (!oldBody || !newBody || oldEnd >= oldBody || newEnd >= newBody ||
+        (oldStart < oldBody) !== (newStart < newBody) ||
+        note.text.slice(oldBody, oldStart) !== current!.text.slice(newBody, newStart)) {
+        throw new Error('Unexpected text outside matched links after Obsidian move');
+      }
+      reformat = true;
+    }
     for (let i = 0; i < note.links.length; i++) {
       const link = note.links[i]!;
       const updated = current.links[i]!;
-      if (!spanMatches(note.text, link, oldEnd) || !spanMatches(current.text, updated, newEnd)
-        || link.start - oldEnd !== updated.start - newEnd
-        || (!(sameText && oldEnd === newEnd) && !current.text.startsWith(note.text.slice(oldEnd, link.start), newEnd))) {
-        throw new Error('Unexpected text outside matched links after Obsidian move');
+      if (!spanMatches(note.text, link, oldEnd) || !spanMatches(current.text, updated, newEnd)) {
+        throw new Error('Unexpected link position after Obsidian move');
       }
+      checkGap(link.start, updated.start);
       const raw = preserve(link, updated, before, path, move, attachments);
-      if (raw !== updated.raw) {
-        (parts ??= []).push(current.text.slice(copyFrom, updated.start), raw);
-        copyFrom = updated.end;
+      if (raw !== link.raw) {
+        (parts ??= []).push(note.text.slice(copyFrom, link.start), raw);
+        copyFrom = link.end;
       }
       oldEnd = link.end;
       newEnd = updated.end;
     }
-    if (note.text.length - oldEnd !== current.text.length - newEnd
-      || !sameText && !current.text.startsWith(note.text.slice(oldEnd), newEnd)) {
-      throw new Error('Unexpected text outside matched links after Obsidian move');
+    checkGap(note.text.length, current.text.length);
+    if (reformat && !reformattedProperties(original!, note.links, current.links, result!)) {
+      throw new Error('Unexpected Properties after Obsidian move');
     }
-    if (parts) {
-      parts.push(current.text.slice(copyFrom));
-      changed.set(path, parts.join(''));
-    }
+    const corrected = parts ? parts.join('') + note.text.slice(copyFrom) : note.text;
+    if (corrected !== current.text) changed.set(path, corrected);
   }
   return changed;
 }

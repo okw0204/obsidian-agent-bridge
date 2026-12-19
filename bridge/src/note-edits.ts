@@ -11,6 +11,7 @@ import { z } from 'zod';
 import { NoteReadError, type NoteSnapshot } from './git-notes.js';
 import type { isolatedMove } from './isolated-move.js';
 import { UnclearLink } from './move-links.js';
+import { RecoveryError } from './recovery.js';
 
 const exec = promisify(execFile);
 const fields = { path: z.string(), text: z.string().refine(text => text.isWellFormed() && !text.includes('\0')) };
@@ -89,7 +90,7 @@ function hasBody(bytes: Buffer) {
   return (closing ? afterOpening.slice(closing.index + closing[0].length) : text).trim().length > 0;
 }
 
-export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<string>, snapshot: (pinned?: string) => Promise<NoteSnapshot>,
+export async function noteEdits(repo: string, branch: string, allowed: ReadonlySet<string>, snapshot: (pinned?: string) => Promise<NoteSnapshot>,
   runMove?: typeof isolatedMove, attachmentPaths: readonly string[] = []) {
   let tail = Promise.resolve();
   const shared = `refs/heads/${branch}`;
@@ -213,7 +214,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       && (op.op !== 'move' || allowed.has(op.to)));
   }
 
-  async function reconcileJournal() {
+  async function reconcileJournal(checkOnly = false) {
     const raw = await readFile(requestFile).catch(error => {
       if (error.code !== 'ENOENT') throw error;
     });
@@ -235,7 +236,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     if (!pending || JSON.parse(await local('show', '-s', '--format=%B', pending)).id !== request.id) {
       throw new Error('保存中の変更案と候補が一致しません');
     }
-    await rm(requestFile);
+    if (!checkOnly) await rm(requestFile);
   }
 
   async function inspect(): Promise<QueueState> {
@@ -596,6 +597,19 @@ fi
     const result = await workspace(proposal.base, proposal.source, context => send(context, proposal, expires));
     if (result.status === 200) await finish(candidate, action === 'approve' ? 'approved' : 'automatic');
     return result;
+  }
+
+  // Startup must not contact the remote, clear a journal or finish a push.
+  try {
+    if ((await local('rev-parse', '--is-bare-repository')).trim() !== 'true') throw new RecoveryError('編集');
+    await exec('git', ['fsck', '--no-dangling', '--no-progress'], { cwd: repo, env: gitEnv });
+    const pending = await resolveRef(pendingRef);
+    if (pending) await visibleDraft(pending);
+    const request = await reconcileJournal(true);
+    if (request === 'damaged') throw new RecoveryError('編集');
+    if (request) await local('cat-file', '-e', `${request.edit.commit}^{commit}`);
+  } catch {
+    throw new RecoveryError('編集');
   }
 
   return {

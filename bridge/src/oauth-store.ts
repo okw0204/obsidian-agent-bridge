@@ -1,33 +1,68 @@
-import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { createPrivateKey, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { closeSync, fstatSync, openSync, constants } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import type { Adapter, AdapterPayload } from 'oidc-provider';
+import { RecoveryError } from './recovery.js';
 
-export function oauthStore(file: string) {
-  const fd = openSync(file, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+function openDatabase(file: string, initialize: boolean) {
+  const flags = initialize ? constants.O_CREAT | constants.O_EXCL : 0;
+  const fd = openSync(file, flags | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o777) !== 0o600) {
       throw new Error('OAuth データベースの権限が不正です');
     }
   } finally { closeSync(fd); }
-  const db = new DatabaseSync(file, { timeout: 5000 });
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS secrets (id INTEGER PRIMARY KEY, jwk TEXT NOT NULL, cookie TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS revoked (client TEXT PRIMARY KEY);
-    CREATE TABLE IF NOT EXISTS records (
-      model TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, expires INTEGER, PRIMARY KEY (model, id)
-    );
-  `);
-  let secrets = db.prepare('SELECT jwk, cookie FROM secrets WHERE id=1').get();
-  if (!secrets) {
+  return new DatabaseSync(file, { timeout: 5000 });
+}
+
+export function initChatGPT(file: string) {
+  let db;
+  try {
+    db = openDatabase(file, true);
+    db.exec(`
+      BEGIN;
+      CREATE TABLE secrets (id INTEGER PRIMARY KEY, jwk TEXT NOT NULL, cookie TEXT NOT NULL);
+      CREATE TABLE revoked (client TEXT PRIMARY KEY);
+      CREATE TABLE records (
+        model TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, expires INTEGER, PRIMARY KEY (model, id)
+      );
+    `);
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-    db.prepare('INSERT OR IGNORE INTO secrets VALUES (1, ?, ?)').run(
+    db.prepare('INSERT INTO secrets VALUES (1, ?, ?)').run(
       JSON.stringify({ ...privateKey.export({ format: 'jwk' }), kid: randomBytes(16).toString('hex'), use: 'sig', alg: 'RS256' }),
       randomBytes(32).toString('hex'),
     );
-    secrets = db.prepare('SELECT jwk, cookie FROM secrets WHERE id=1').get()!;
+    db.exec('COMMIT');
+  } catch {
+    throw new RecoveryError('OAuth');
+  } finally {
+    db?.close();
   }
+}
+
+export function oauthStore(file: string) {
+  let db;
+  try {
+    db = openDatabase(file, false);
+    return loadStore(db);
+  } catch {
+    db?.close();
+    throw new RecoveryError('OAuth');
+  }
+}
+
+function loadStore(db: DatabaseSync) {
+  const secrets = db.prepare('SELECT jwk, cookie FROM secrets WHERE id=1').get();
+  if (!secrets || !/^[a-f0-9]{64}$/.test(String(secrets.cookie))
+    || db.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok'
+    || db.prepare(`SELECT 1 FROM records WHERE NOT json_valid(payload) OR json_type(payload) != 'object'
+      OR model = '' OR id = '' OR typeof(expires) NOT IN ('integer','null') LIMIT 1`).get()) {
+    throw new RecoveryError('OAuth');
+  }
+  const jwk = JSON.parse(String(secrets.jwk));
+  if (jwk.kty !== 'RSA' || jwk.use !== 'sig' || jwk.alg !== 'RS256' || !jwk.kid) throw new RecoveryError('OAuth');
+  createPrivateKey({ key: jwk, format: 'jwk' });
   const revoked = db.prepare('SELECT 1 FROM revoked WHERE client=?');
   const isRevoked = (client: string) => !!revoked.get(client);
   const lookup = (row: Record<string, unknown> | undefined): AdapterPayload | undefined => {
@@ -36,7 +71,7 @@ export function oauthStore(file: string) {
     return typeof payload.clientId === 'string' && isRevoked(payload.clientId) ? undefined : payload;
   };
   class SqliteAdapter implements Adapter {
-    constructor(private readonly model: string) {}
+    constructor(private readonly model: string) { }
     async upsert(id: string, payload: AdapterPayload, ttl?: number) {
       db.prepare('DELETE FROM records WHERE expires <= ?').run(Date.now());
       db.prepare('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)').run(
@@ -59,6 +94,8 @@ export function oauthStore(file: string) {
       db.prepare("DELETE FROM records WHERE model=? AND json_extract(payload,'$.grantId')=?").run(this.model, id);
     }
   }
-  return { adapter: SqliteAdapter, jwks: { keys: [JSON.parse(String(secrets.jwk))] }, cookie: String(secrets.cookie), isRevoked,
-    revoke(client: string) { db.prepare('INSERT OR IGNORE INTO revoked VALUES (?)').run(client); }, close: () => db.close() };
+  return {
+    adapter: SqliteAdapter, jwks: { keys: [jwk] }, cookie: String(secrets.cookie), isRevoked,
+    revoke(client: string) { db.prepare('INSERT OR IGNORE INTO revoked VALUES (?)').run(client); }, close: () => db.close()
+  };
 }

@@ -1,12 +1,16 @@
 import { isAbsolute } from 'node:path';
 import { createApp } from './app.js';
 import { isolatedMove } from './isolated-move.js';
-import { oauthStore } from './oauth-store.js';
+import { initChatGPT, oauthStore } from './oauth-store.js';
+import { RecoveryError } from './recovery.js';
 
 try {
   const { BRIDGE_CHATGPT_ORIGIN: origin, BRIDGE_CHATGPT_DATABASE: database,
     BRIDGE_CHATGPT_CONNECTION_KEY: connectionKey, BRIDGE_CHATGPT_REDIRECT_URI: redirectUri } = process.env;
-  if (process.argv[2] === 'revoke-chatgpt') {
+  if (process.argv[2] === 'init-chatgpt') {
+    if (!database || !isAbsolute(database) || process.argv.length !== 3) throw new Error('invalid initialization');
+    initChatGPT(database);
+  } else if (process.argv[2] === 'revoke-chatgpt') {
     const id = process.argv[3];
     if (!database || !isAbsolute(database) || !id || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('invalid revocation');
     const state = oauthStore(database);
@@ -50,7 +54,7 @@ try {
       if (!ownerOrigin || !clientId || !clientSecret || !userId) throw new Error('incomplete owner configuration');
       owner = { origin: ownerOrigin, clientId, clientSecret, userId };
     }
-    const app = createApp({
+    const app = await createApp({
       repo, branch, allowedPaths: JSON.parse(notes), owner,
       runMove: moveEnabled === '1' ? isolatedMove : undefined,
       allowedAttachments: JSON.parse(attachments), museToken, museWriteToken, chatgpt, chatgptWrite: chatgptWriteEnabled
@@ -61,7 +65,7 @@ try {
       if (error) { process.stderr.write('HTTP サーバーを開始できませんでした。\n'); process.exitCode = 1; }
     });
   }
-} catch {
-  process.stderr.write('Bridge の設定またはコマンド引数を確認してください。\n');
+} catch (error) {
+  process.stderr.write(error instanceof RecoveryError ? `${error.message}\n` : 'Bridge の設定またはコマンド引数を確認してください。\n');
   process.exitCode = 1;
 }

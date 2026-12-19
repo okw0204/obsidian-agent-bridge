@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { inflateSync } from 'node:zlib';
 import { createApp } from '../dist/app.js';
@@ -112,6 +113,53 @@ function twoPagePdf() {
   return `${pdf}xref\n0 7\n0000000000 65535 f \n${offsets.map(offset => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
 }
 
+function initChatGPT(database) {
+  execFileSync(process.execPath, ['dist/main.js', 'init-chatgpt'], {
+    env: { PATH: process.env.PATH, BRIDGE_CHATGPT_DATABASE: database }, timeout: 5000,
+  });
+}
+
+test('Startup and revocation never recreate missing or damaged OAuth state', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'oauth-recovery-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  execFileSync('git', ['init', '--quiet', '--bare', root]);
+  const database = join(root, 'oauth.sqlite');
+  const run = (...args) => spawnSync(process.execPath, ['dist/main.js', ...args], {
+    encoding: 'utf8', timeout: 5000,
+    env: {
+      PATH: process.env.PATH, BRIDGE_GIT_DIR: root, BRIDGE_BRANCH: branch,
+      BRIDGE_ALLOWED_NOTES: '[]', BRIDGE_MUSE_TOKEN: museToken,
+      BRIDGE_CHATGPT_ORIGIN: 'https://reader.example', BRIDGE_CHATGPT_DATABASE: database,
+      BRIDGE_CHATGPT_CONNECTION_KEY: 'b'.repeat(64), BRIDGE_CHATGPT_REDIRECT_URI: 'https://client.example/callback',
+    },
+  });
+  for (const args of [['revoke-chatgpt', 'client'], ['public-reader']]) {
+    const result = run(...args);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /OAuth.*復旧/);
+    await assert.rejects(access(database), { code: 'ENOENT' });
+  }
+  for (const damage of ['', 'private marker', 'DELETE FROM secrets', 'DROP TABLE revoked',
+    "INSERT INTO records VALUES ('Client','id','private marker',NULL)"]) {
+    initChatGPT(database);
+    if (damage === '' || damage === 'private marker') await writeFile(database, damage);
+    else {
+      const db = new DatabaseSync(database);
+      db.exec(damage);
+      db.close();
+    }
+    const before = await readFile(database);
+    for (const args of [['public-reader'], ['init-chatgpt']]) {
+      const result = run(...args);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /OAuth.*復旧/);
+      assert.doesNotMatch(result.stderr + result.stdout, /private marker|b{64}/);
+      assert.ok(before.equals(await readFile(database)));
+    }
+    await rm(database);
+  }
+});
+
 const museWriteToken = 'local-write-acceptance-token-not-a-secret';
 async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttachments, writable = false, runMove) {
   const root = await mkdtemp(join(tmpdir(), 'muse-notes-'));
@@ -177,14 +225,24 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
     origin: baseUrl, database: join(root, 'oauth.sqlite'),
     connectionKey: 'b'.repeat(64), redirectUri: `${baseUrl}/client-callback`
   } : undefined;
-  const app = (excluded = []) => createApp({
+  if (chatgpt) initChatGPT(chatgpt.database);
+  const app = (excluded = [], overrides) => createApp({
     runMove: runMove ?? moveNotes.bind(null, join(root, 'scratch')),
     owner: writable ? { origin: baseUrl, userId: '12345', clientId: 'local-client', clientSecret: 'a'.repeat(40) } : undefined,
     repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath, unlinkedPath, relatedPath, ...extraPaths]
       .filter(path => !excluded.includes(path)), museToken, chatgpt,
     allowedAttachments, museWriteToken: writable ? museWriteToken : undefined, chatgptWrite: writable,
+    ...overrides,
   });
-  server.on('request', app());
+  server.on('request', await app());
+
+  async function restart(excluded, overrides) {
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    server = createServer(await app(excluded, overrides));
+    const ready = once(server, 'listening');
+    server.listen(port, '127.0.0.1');
+    await ready;
+  }
 
   return {
     initialCommit,
@@ -246,12 +304,19 @@ if (command === 'move') {
       process.env.PATH = root + ':' + previous;
       t.after(() => { process.env.PATH = previous; });
     },
-    async restart(excluded) {
-      await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-      server = createServer(app(excluded));
-      const ready = once(server, 'listening');
-      server.listen(port, '127.0.0.1');
-      await ready;
+    restart,
+    async rebuild() {
+      const fresh = {
+        repo: join(root, 'new.git'), museToken: 'c'.repeat(64), museWriteToken: 'd'.repeat(64),
+        chatgpt: { ...chatgpt, database: join(root, 'new.sqlite'), connectionKey: 'e'.repeat(64) },
+        owner: { origin: baseUrl, userId: '12345', clientId: 'local-client', clientSecret: 'f'.repeat(40) },
+      };
+      git(root, 'init', '--quiet', '--bare', fresh.repo);
+      git(fresh.repo, 'remote', 'add', 'origin', remote);
+      git(fresh.repo, 'fetch', '--quiet', 'origin', `refs/heads/${branch}`);
+      initChatGPT(fresh.chatgpt.database);
+      await restart([], fresh);
+      return { baseUrl, ...fresh };
     },
     getNote: (path, { range = {}, ...options } = {}) => get('/api/note', { path, ...range }, options),
     get,
@@ -290,6 +355,7 @@ fi
       await writeFile(join(remote, 'hooks', 'post-receive'), `#!/bin/sh\n${script}\n`, { mode: 0o700 });
     },
     breakJournal: () => writeFile(join(repo, 'bridge-edit.json'), '{"edit":'),
+    breakPending: () => writeFile(join(repo, 'refs/bridge/pending'), 'private marker\n'),
     async corruptText(byte) {
       const file = join(repo, 'bridge-edit.json');
       const bytes = await readFile(file);
@@ -304,7 +370,7 @@ exec "${gitPath}" "$@"
 `, { mode: 0o700 });
       const child = spawn(process.execPath, ['--input-type=module', '-e', `
         import { createApp } from ${JSON.stringify(new URL('../dist/app.js', import.meta.url).href)};
-        const app = createApp(${JSON.stringify({ repo, branch, allowedPaths: [livePath], museToken, museWriteToken })});
+        const app = await createApp(${JSON.stringify({ repo, branch, allowedPaths: [livePath], museToken, museWriteToken })});
         const server = app.listen(0, '127.0.0.1', () => process.send(server.address().port));
       `], { env: { ...process.env, PATH: root + ':' + process.env.PATH }, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
       t.after(() => child.kill());
@@ -981,12 +1047,27 @@ test('Recovery keeps the draft separate when the PC has advanced', async t => {
 });
 
 test('An incomplete request record blocks edits and explains recovery', async t => {
-  const { breakJournal, edit, initialCommit, get, baseUrl, remoteHead } = await fixture(t, false, [], undefined, true);
+  const { breakJournal, edit, initialCommit, get, baseUrl, remoteHead, restart } = await fixture(t, false, [], undefined, true);
   await breakJournal();
   assert.equal((await get('/api/proposal')).body.reason, 'recovery_required');
   assert.equal((await edit(initialCommit, [{ op: 'delete', path: livePath }])).body.error, 'recovery_required');
   const { open } = await ownerLogin(t, baseUrl);
   assert.match((await open()).html, /復旧/);
+  await assert.rejects(restart(), /編集.*復旧/);
+  assert.equal(remoteHead(), initialCommit);
+});
+
+test('Offline restart keeps the proposal, but a broken pending ref stops startup', async t => {
+  const { edit, initialCommit, get, restart, disconnectRemote, reconnectRemote, breakPending, remoteHead } =
+    await fixture(t, false, [], undefined, true);
+  assert.equal((await edit(initialCommit, [{ op: 'delete', path: livePath }])).body.error, 'approval_required');
+  await disconnectRemote();
+  await restart();
+  assert.equal((await get('/api/proposal')).body.reason, 'shared_state_unavailable');
+  await reconnectRemote();
+  assert.equal((await get('/api/proposal')).body.reason, 'approval_required');
+  await breakPending();
+  await assert.rejects(restart(), /編集.*復旧/);
   assert.equal(remoteHead(), initialCommit);
 });
 
@@ -1436,9 +1517,39 @@ test('Muse reads only permitted images and individual PDF pages without changing
   assert.deepEqual(await read(pdfPath, 1), { status: 422, body: '{"error":"pdf_page_unavailable"}' });
 });
 
-for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} with explicitly granted scope and OAuth survives restart and revocation`, async t => {
-  const { baseUrl, chatgpt, get, getNote, publish, restart, remoteHead, enableMoves } =
-    await fixture(t, true, [archivedPrivatePath, nestedPath], [imagePath, pdfPath], true);
+test('After total loss only shared notes and history return; both clients must reconnect and approvals expire', async t => {
+  const site = await fixture(t, true, [], undefined, true);
+  const { baseUrl, edit, initialCommit, get, getNote, remoteHead } = site;
+  const old = await connectChatGPT(site, true);
+  const { commit, requestId } = (await edit(initialCommit, [{ op: 'append', path: livePath, text: '共有済み' }])).body;
+  const deletion = [{ op: 'delete', path: livePath }];
+  assert.equal((await edit(commit, deletion)).body.error, 'approval_required');
+  const pending = (await get('/api/proposal')).body;
+  const first = await ownerLogin(t, baseUrl);
+  const { ticket } = await first.open();
+  assert.ok(ticket);
+  t.mock.restoreAll();
+
+  const fresh = await site.rebuild();
+  assert.equal((await getNote(livePath)).status, 401);
+  assert.equal((await old.mcp(old.tokens.access_token, 'tools/list')).status, 401);
+  assert.equal((await first.decide(ticket, 'approve')).status, 401);
+  const restored = fullNote(commit, initialText + '共有済み').body;
+  assert.deepEqual((await getNote(livePath, { token: fresh.museToken })).body, restored);
+  const next = await connectChatGPT(fresh, true);
+  assert.notDeepEqual(next.keys, old.keys);
+  assert.deepEqual(await next.result(next.tokens.access_token, livePath), restored);
+  assert.deepEqual((await next.tool(next.tokens.access_token, 'read_proposal', {})).body, { status: 'none' });
+  assert.equal((await site.retry(pending.candidate, fresh.museWriteToken)).body.error, 'proposal_changed');
+  const owner = await ownerLogin(t, baseUrl);
+  assert.ok((await (await owner.history()).text()).includes(requestId));
+  assert.match(await (await owner.history(commit)).text(), /共有済み/);
+  assert.equal((await edit(commit, deletion, fresh.museWriteToken)).body.error, 'approval_required');
+  assert.equal((await owner.decide(ticket, 'approve')).status, 403);
+  assert.equal(remoteHead(), commit);
+});
+
+async function connectChatGPT({ baseUrl, chatgpt }, write) {
   const resource = `${baseUrl}/mcp`;
   const request = (path, options = {}) => fetch(new URL(path, baseUrl), {
     redirect: 'manual', signal: AbortSignal.timeout(4000), ...options,
@@ -1532,6 +1643,14 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
     return { isError: result.isError, body: JSON.parse(result.content[0].text) };
   };
   const result = async (token, path, range = {}) => (await tool(token, 'read_note', { path, ...range })).body;
+  return { request, resource, discovery, client_id, tokenRequest, tokens, keys, mcp, tool, result };
+}
+
+for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} with explicitly granted scope and OAuth survives restart and revocation`, async t => {
+  const site = await fixture(t, true, [archivedPrivatePath, nestedPath], [imagePath, pdfPath], true);
+  const { baseUrl, chatgpt, get, getNote, publish, restart, remoteHead, enableMoves } = site;
+  const { request, resource, discovery, client_id, tokenRequest, tokens, keys, mcp, tool, result } =
+    await connectChatGPT(site, write);
   assert.deepEqual(await result(tokens.access_token, livePath), (await getNote(livePath)).body);
   const range = { offset: 0, limit: 29 };
   assert.deepEqual(await result(tokens.access_token, largePath, range), (await getNote(largePath, { range })).body);

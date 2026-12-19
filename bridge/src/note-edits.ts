@@ -18,6 +18,7 @@ const fields = { path: z.string(), text: z.string().refine(text => text.isWellFo
 const offset = z.number().int().nonnegative();
 const revision = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const conflict = '競合の解消';
+const withdrawn = '変更対象の一部を取り下げ';
 const requestId = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 export const editSchema = z.strictObject({
   commit: revision,
@@ -257,9 +258,13 @@ export async function noteEdits(repo: string, branch: string, allowed: ReadonlyS
   async function visibleDraft(candidate: string) {
     const { base, info, paths } = await readDraft(candidate);
     const first = await resolveRef(originalRef(candidate));
+    if (!first && (info.conflicted || info.reasons.includes(conflict) || info.reasons.includes(withdrawn))) {
+      throw new RecoveryError('編集');
+    }
     let original;
     if (first) {
       const draft = await readDraft(first);
+      if (first === candidate) throw new RecoveryError('編集');
       original = { candidate: first, paths: [...targets(draft.paths, draft.info.merges)] };
     }
     if (!visiblePaths(paths, info.merges) || original?.paths.some(path => !allowed.has(path))) {
@@ -471,7 +476,7 @@ export async function noteEdits(repo: string, branch: string, allowed: ReadonlyS
         if (![...current].some(path => prior.has(path))) return failure(409, 'proposal_changed');
         if (previous.conflicted || await git('--literal-pathspecs', 'diff-tree', '-r', '--name-only', '-z',
           previous.base, commit, '--', ...prior, ...current)) reasons.add(conflict);
-        if (original.some(path => !current.has(path))) reasons.add('変更対象の一部を取り下げ');
+        if (original.some(path => !current.has(path))) reasons.add(withdrawn);
       }
       // Git lists both paths of the same moved note.
       if (paths.length - (move ? 1 : 0) >= 10) reasons.add('10 ノート以上の変更');
@@ -603,8 +608,15 @@ fi
   try {
     if ((await local('rev-parse', '--is-bare-repository')).trim() !== 'true') throw new RecoveryError('編集');
     await exec('git', ['fsck', '--no-dangling', '--no-progress'], { cwd: repo, env: gitEnv });
-    const pending = await resolveRef(pendingRef);
+    const [pending, approved, attempt, published] = await Promise.all(
+      [pendingRef, receiptRef, attemptRef, publishedRef].map(resolveRef)
+    );
     if (pending) await visibleDraft(pending);
+    for (const commit of new Set([approved, attempt, published])) {
+      if (!commit) continue;
+      const { info } = await readDraft(commit);
+      if ((commit === approved || commit === attempt) && !info.reasons.length) throw new RecoveryError('編集');
+    }
     const request = await reconcileJournal(true);
     if (request === 'damaged') throw new RecoveryError('編集');
     if (request) await local('cat-file', '-e', `${request.edit.commit}^{commit}`);

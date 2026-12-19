@@ -1,7 +1,7 @@
 import { isAbsolute } from 'node:path';
 import { createApp } from './app.js';
 import { isolatedMove } from './isolated-move.js';
-import { initChatGPT, oauthStore } from './oauth-store.js';
+import { initChatGPT, oauthStore, validClientId } from './oauth-store.js';
 import { RecoveryError } from './recovery.js';
 
 try {
@@ -12,7 +12,7 @@ try {
     initChatGPT(database);
   } else if (process.argv[2] === 'revoke-chatgpt') {
     const id = process.argv[3];
-    if (!database || !isAbsolute(database) || !id || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('invalid revocation');
+    if (!database || !isAbsolute(database) || !validClientId(id)) throw new Error('invalid revocation');
     const state = oauthStore(database);
     try { state.revoke(id); } finally { state.close(); }
     process.stdout.write('ChatGPT 接続を失効しました。\n');

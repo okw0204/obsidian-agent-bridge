@@ -124,23 +124,26 @@ test('Startup and revocation never recreate missing or damaged OAuth state', asy
   t.after(() => rm(root, { recursive: true, force: true }));
   execFileSync('git', ['init', '--quiet', '--bare', root]);
   const database = join(root, 'oauth.sqlite');
-  const run = (...args) => spawnSync(process.execPath, ['dist/main.js', ...args], {
-    encoding: 'utf8', timeout: 5000,
-    env: {
-      PATH: process.env.PATH, BRIDGE_GIT_DIR: root, BRIDGE_BRANCH: branch,
-      BRIDGE_ALLOWED_NOTES: '[]', BRIDGE_MUSE_TOKEN: museToken,
-      BRIDGE_CHATGPT_ORIGIN: 'https://reader.example', BRIDGE_CHATGPT_DATABASE: database,
-      BRIDGE_CHATGPT_CONNECTION_KEY: 'b'.repeat(64), BRIDGE_CHATGPT_REDIRECT_URI: 'https://client.example/callback',
-    },
-  });
-  for (const args of [['revoke-chatgpt', 'client'], ['public-reader']]) {
-    const result = run(...args);
+  function expectRecovery(...args) {
+    const result = spawnSync(process.execPath, ['dist/main.js', ...args], {
+      encoding: 'utf8', timeout: 5000,
+      env: {
+        PATH: process.env.PATH, BRIDGE_GIT_DIR: root, BRIDGE_BRANCH: branch,
+        BRIDGE_ALLOWED_NOTES: '[]', BRIDGE_MUSE_TOKEN: museToken,
+        BRIDGE_CHATGPT_ORIGIN: 'https://reader.example', BRIDGE_CHATGPT_DATABASE: database,
+        BRIDGE_CHATGPT_CONNECTION_KEY: 'b'.repeat(64), BRIDGE_CHATGPT_REDIRECT_URI: 'https://client.example/callback',
+      },
+    });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /OAuth.*復旧/);
+    assert.doesNotMatch(result.stderr + result.stdout, /private marker|b{64}/);
+  }
+  for (const args of [['revoke-chatgpt', 'client'], ['public-reader']]) {
+    expectRecovery(...args);
     await assert.rejects(access(database), { code: 'ENOENT' });
   }
   for (const damage of ['', 'private marker', 'DELETE FROM secrets', 'DROP TABLE revoked',
-    "INSERT INTO records VALUES ('Client','id','private marker',NULL)"]) {
+    "INSERT INTO revoked VALUES ('')", "INSERT INTO records VALUES ('Client','id','private marker',NULL)"]) {
     initChatGPT(database);
     if (damage === '' || damage === 'private marker') await writeFile(database, damage);
     else {
@@ -149,13 +152,9 @@ test('Startup and revocation never recreate missing or damaged OAuth state', asy
       db.close();
     }
     const before = await readFile(database);
-    for (const args of [['public-reader'], ['init-chatgpt']]) {
-      const result = run(...args);
-      assert.equal(result.status, 1);
-      assert.match(result.stderr, /OAuth.*復旧/);
-      assert.doesNotMatch(result.stderr + result.stdout, /private marker|b{64}/);
-      assert.ok(before.equals(await readFile(database)));
-    }
+    expectRecovery('public-reader');
+    expectRecovery('init-chatgpt');
+    assert.ok(before.equals(await readFile(database)));
     await rm(database);
   }
 });
@@ -334,6 +333,7 @@ if (command === 'move') {
     },
     remoteHead: () => git(remote, 'rev-parse', `refs/heads/${branch}`),
     remoteGit: (...args) => git(remote, ...args),
+    serviceGit: (...args) => git(repo, ...args),
     async receivePack(script) {
       const wrapper = join(root, 'receive-pack');
       await writeFile(wrapper, `#!/bin/sh\n${script}\n`, { mode: 0o700 });
@@ -1070,6 +1070,30 @@ test('Offline restart keeps the proposal, but a broken pending ref stops startup
   await assert.rejects(restart(), /編集.*復旧/);
   assert.equal(remoteHead(), initialCommit);
 });
+
+test('A resolution cannot be approved after losing the original proposal', async t => {
+  const { edit, initialCommit, get, publish, restart, serviceGit, remoteHead } = await fixture(t, false, [], undefined, true);
+  await edit(initialCommit, [{ op: 'delete', path: livePath }]);
+  const old = (await get('/api/proposal')).body;
+  const pc = await publish(livePath, 'PC');
+  assert.equal((await edit(pc, [{ op: 'append', path: livePath, text: 'AI' }], undefined, old.candidate)).body.error,
+    'approval_required');
+  const { candidate } = (await get('/api/proposal')).body;
+  serviceGit('update-ref', '-d', `refs/bridge/original/${candidate}`);
+  await assert.rejects(restart(), /編集.*復旧/);
+  assert.equal(remoteHead(), pc);
+});
+
+for (const ref of ['last-published', 'last-approved', 'approval-attempt']) {
+  test(`Startup refuses an invalid ${ref} receipt even when its Git object exists`, async t => {
+    const { initialCommit, edit, restart, serviceGit, remoteHead } = await fixture(t, false, [], undefined, true);
+    const { commit } = (await edit(initialCommit, [{ op: 'append', path: livePath, text: 'AI' }])).body;
+    const invalid = ref === 'last-published' ? serviceGit('rev-parse', `${commit}:${livePath}`) : commit;
+    serviceGit('update-ref', `refs/bridge/${ref}/${branch}`, invalid);
+    await assert.rejects(restart(), /編集.*復旧/);
+    assert.equal(remoteHead(), commit);
+  });
+}
 
 for (const byte of [0xff, 0xe5]) {
   test(`A corrupted append cannot be sent even when its bytes still decode (${byte})`, async t => {

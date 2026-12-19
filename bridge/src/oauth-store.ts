@@ -4,6 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import type { Adapter, AdapterPayload } from 'oidc-provider';
 import { RecoveryError } from './recovery.js';
 
+export const validClientId = (value: unknown): value is string =>
+  typeof value === 'string' && /^[A-Za-z0-9_-]+$/.test(value);
+
 function openDatabase(file: string, initialize: boolean) {
   const flags = initialize ? constants.O_CREAT | constants.O_EXCL : 0;
   const fd = openSync(file, flags | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
@@ -63,6 +66,9 @@ function loadStore(db: DatabaseSync) {
   const jwk = JSON.parse(String(secrets.jwk));
   if (jwk.kty !== 'RSA' || jwk.use !== 'sig' || jwk.alg !== 'RS256' || !jwk.kid) throw new RecoveryError('OAuth');
   createPrivateKey({ key: jwk, format: 'jwk' });
+  for (const { client } of db.prepare('SELECT client FROM revoked').iterate()) {
+    if (!validClientId(client)) throw new RecoveryError('OAuth');
+  }
   const revoked = db.prepare('SELECT 1 FROM revoked WHERE client=?');
   const isRevoked = (client: string) => !!revoked.get(client);
   const lookup = (row: Record<string, unknown> | undefined): AdapterPayload | undefined => {

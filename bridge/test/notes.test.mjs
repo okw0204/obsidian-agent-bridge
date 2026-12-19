@@ -145,7 +145,8 @@ test('Startup and revocation never recreate missing or damaged OAuth state', asy
   for (const damage of ['', 'private marker', 'DELETE FROM secrets', 'DROP TABLE revoked',
     "INSERT INTO revoked VALUES ('')", "INSERT INTO records VALUES ('Client','id','private marker',NULL)",
     "INSERT INTO records VALUES ('Client','id','{}',NULL)",
-    `INSERT INTO records VALUES ('AccessToken','read','{"kind":"AccessToken","jti":"write","clientId":"user"}',1)`,
+    `INSERT INTO records VALUES ('Client','user','{"client_id":"user","token_endpoint_auth_method":"none","redirect_uris":["https://client.example/callback"]}',NULL);
+     INSERT INTO records VALUES ('AccessToken','read','{"kind":"AccessToken","jti":"write","clientId":"user"}',4102444800000)`,
     `INSERT INTO records VALUES ('AccessToken','read','{"kind":"AccessToken","jti":"read","clientId":"lost"}',4102444800000)`]) {
     await writeFile(database, intact);
     if (damage === '' || damage === 'private marker') await writeFile(database, damage);

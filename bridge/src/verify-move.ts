@@ -9,6 +9,7 @@ const wikiLink = /^!?\[\[([^\[\]\r\n]+)\]\]/;
 const punctuation = /^[!-/:-@\[-`{-~]$/;
 const unescape = (path: string) => path.replace(/\\([!-/:-@\[-`{-~])/g, '$1');
 const destinationText = ({ raw, start, end }: Link) => raw.slice(start, end);
+const markerCount = (raw: string) => raw.match(/%%|\$\$/g)?.length ?? 0;
 const markdown = new Marked({
   extensions: [
     {
@@ -20,6 +21,7 @@ const markdown = new Marked({
     },
     {
       name: 'obsidianCommentBlock', level: 'block',
+      start: source => source.search(/(?<=\n) {0,3}%%/),
       tokenizer(source) {
         const raw = /^ {0,3}%%[\s\S]*?%%[ \t]*(?:\n|$)/.exec(source)?.[0];
         if (raw) return { type: 'obsidianCommentBlock', raw };
@@ -34,6 +36,7 @@ const markdown = new Marked({
     },
     {
       name: 'obsidianMathBlock', level: 'block',
+      start: source => source.search(/(?<=\n) {0,3}\$\$/),
       tokenizer(source) {
         const raw = /^ {0,3}\$\$[\s\S]*?\$\$[ \t]*(?:\n|$)/.exec(source)?.[0];
         if (raw) return { type: 'obsidianMathBlock', raw };
@@ -137,7 +140,7 @@ function noteLinks(text: string) {
     markdown.walkTokens([block], token => {
       if (token.type === 'html') opaqueBlock = true;
       if (region && (token.type === 'code' || token.type === 'codespan')) {
-        codeMarkers += token.raw.match(/%%|\$\$/g)?.length ?? 0;
+        codeMarkers += markerCount(token.raw);
       }
       const link = destination(token);
       if (!link) return;
@@ -164,7 +167,7 @@ function noteLinks(text: string) {
       const start = body + region.index;
       const end = start + region[0].length;
       // Ignore delimiters only when the lexer accounts for every marker as code.
-      if (start >= cursor && codeMarkers && codeMarkers === block.raw.match(/%%|\$\$/g)?.length) {
+      if (start >= cursor && codeMarkers && codeMarkers === markerCount(block.raw)) {
         opaque.lastIndex = blockEnd - body;
         region = opaque.exec(source);
         break;

@@ -62,6 +62,26 @@ test('A move can pin a formerly unique shorthand if the new filename introduces 
     [['Archive/Nested/Missing.md', '# Existing']]), UnclearLink);
 });
 
+test('Folder-qualified wikilinks match a unique path suffix without overriding explicit paths', () => {
+  const path = 'Notes/Project/Old.md';
+  const to = 'Archive/New.md';
+  const old = '[[Project/Old]]';
+  const updated = '[[Archive/New]]';
+  function check(before, after, extra = []) {
+    const other = extra.map(name => [name, 'Other']);
+    verifyMove(new Map([[path, 'Moved'], [reader, before], ...other]),
+      new Map([[to, 'Moved'], [reader, after], ...other]), { path, to }, attachments);
+  }
+  check(old, updated, ['Other/NotProject/Old.md']);
+  check('[[Project/Old.md#Title|alias]]', '[[Archive/New.md#Title|alias]]');
+  assert.throws(() => check(old, old));
+  assert.throws(() => check(old, updated, ['Other/Project/Old.md']), UnclearLink);
+  assert.throws(() => check(old, updated, ['Project/Old.md']));
+  for (const explicit of ['[[/Project/Old]]', '[[./Project/Old]]', '[Old](Project/Old.md)']) {
+    assert.throws(() => check(explicit, explicit.replace('Project/Old', 'Archive/New')));
+  }
+});
+
 test('The result must contain exactly the requested rename', () => {
   const notes = new Map([[from, 'one'], [reader, 'two']]);
   for (const result of [

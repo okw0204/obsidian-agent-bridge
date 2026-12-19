@@ -216,10 +216,10 @@ function noteLinks(text: string) {
 }
 
 const fold = (text: string) => text.normalize('NFC').toLowerCase();
-type Index = { names: Map<string, Set<string>>; exact: Map<string, Set<string>> };
+type Index = { suffixes: Map<string, Set<string>>; exact: Map<string, Set<string>> };
 
 function indexPaths(notes: ReadonlyMap<string, string>, attachments: ReadonlySet<string>): Index {
-  const names = new Map<string, Set<string>>();
+  const suffixes = new Map<string, Set<string>>();
   const exact = new Map<string, Set<string>>();
   function add(index: Map<string, Set<string>>, name: string, path: string) {
     const key = fold(name);
@@ -227,21 +227,25 @@ function indexPaths(notes: ReadonlyMap<string, string>, attachments: ReadonlySet
     if (paths) paths.add(path);
     else index.set(key, new Set([path]));
   }
-  for (const paths of [notes.keys(), attachments.keys()]) for (const path of paths) {
-    add(exact, path, path);
-    add(names, posix.basename(path), path);
-    if (notes.has(path)) {
-      const stem = path.replace(/\.md$/i, '');
-      add(exact, stem, path);
-      add(names, posix.basename(stem), path);
+  function index(name: string, path: string) {
+    add(exact, name, path);
+    // Obsidian can shorten a wikilink at any folder boundary, not just to a basename.
+    if (!name.includes('/')) add(suffixes, name, path);
+    for (let i = name.indexOf('/'); i >= 0; i = name.indexOf('/', i + 1)) {
+      add(suffixes, name.slice(i + 1), path);
     }
   }
-  return { names, exact };
+  for (const path of notes.keys()) {
+    index(path, path);
+    index(path.replace(/\.md$/i, ''), path);
+  }
+  for (const path of attachments) index(path, path);
+  return { suffixes, exact };
 }
 
 const empty: ReadonlySet<string> = new Set();
 
-function targets(link: Link, source: string, { names, exact }: Index) {
+function targets(link: Link, source: string, { suffixes, exact }: Index) {
   const raw = destinationText(link);
   let path = link.wiki ? raw : unescape(raw);
   if (!path) return link.raw[link.end] === '#' ? new Set([source]) : empty;
@@ -259,9 +263,10 @@ function targets(link: Link, source: string, { names, exact }: Index) {
   if (path.startsWith('/')) return exact.get(fold(tail)) ?? empty;
   const relative = fold(posix.join(posix.dirname(source), path));
   if (relativePath) return exact.get(relative) ?? empty;
-  if (!path.includes('/')) return names.get(fold(path)) ?? empty;
-  const rooted = exact.get(fold(path));
-  if (link.wiki) return rooted ?? empty;
+  const key = fold(path);
+  if (!path.includes('/')) return suffixes.get(key) ?? empty;
+  const rooted = exact.get(key);
+  if (link.wiki) return rooted ?? suffixes.get(key) ?? empty;
   const local = exact.get(relative);
   return rooted && local && rooted !== local ? new Set([...rooted, ...local]) : rooted ?? local ?? empty;
 }

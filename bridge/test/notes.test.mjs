@@ -418,6 +418,26 @@ test('Official Obsidian CLI preserves references through REST and Git',
     assert.match(updated, /Renamed.*#\^id[\s\S]*Renamed.*#Title/);
   });
 
+test('An isolated move publishes a folder-qualified shorthand and asks about ambiguous suffixes',
+  { skip: process.env.BRIDGE_TEST_ISOLATED_MOVE !== '1' }, async t => {
+    const path = 'Notes/Project/Old.md';
+    const other = 'Other/Project/Old.md';
+    const to = 'Archive/New.md';
+    const { publish, edit, remoteHead, remoteGit } = await fixture(t, false, [path, other, to], [], true, isolatedMove);
+    await publish(path, '# Old');
+    await publish(other, '# Other');
+    const commit = await publish(relatedPath, '[[Project/Old]]');
+    const operations = [{ op: 'move', path, to }];
+    const ambiguous = await edit(commit, operations);
+    assert.equal(ambiguous.body.error, 'link_confirmation_required');
+    assert.equal(remoteHead(), commit);
+    const unique = await publish(other);
+    const result = await edit(unique, operations);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(remoteGit('show', `${branch}:${to}`), '# Old');
+    assert.match(remoteGit('show', `${branch}:${relatedPath}`), /^\[\[(?:Archive\/|\.\/)?New\]\]$/);
+  });
+
 test('An isolated worker cannot publish unrelated content by reporting a successful move', async t => {
   const bin = await mkdtemp(join(tmpdir(), 'worker-'));
   const previous = process.env.PATH;

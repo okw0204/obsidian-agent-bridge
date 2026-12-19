@@ -21,7 +21,6 @@ const markdown = new Marked({
     },
     {
       name: 'obsidianCommentBlock', level: 'block',
-      start: source => source.search(/(?<=\n) {0,3}%%/),
       tokenizer(source) {
         const raw = /^ {0,3}%%[\s\S]*?%%[ \t]*(?:\n|$)/.exec(source)?.[0];
         if (raw) return { type: 'obsidianCommentBlock', raw };
@@ -36,7 +35,6 @@ const markdown = new Marked({
     },
     {
       name: 'obsidianMathBlock', level: 'block',
-      start: source => source.search(/(?<=\n) {0,3}\$\$/),
       tokenizer(source) {
         const raw = /^ {0,3}\$\$[\s\S]*?\$\$[ \t]*(?:\n|$)/.exec(source)?.[0];
         if (raw) return { type: 'obsidianMathBlock', raw };
@@ -163,6 +161,7 @@ function noteLinks(text: string) {
     // Nested Markdown tokens have no source offsets. Use occurrences only if every
     // occurrence in the block is accounted for (including lookalikes in code or comments).
     const blockEnd = cursor + block.raw.length;
+    let editableEnd = blockEnd;
     while (region && body + region.index < blockEnd) {
       const start = body + region.index;
       const end = start + region[0].length;
@@ -173,16 +172,22 @@ function noteLinks(text: string) {
         break;
       }
       // An Obsidian delimiter can cross Markdown block boundaries.
-      if (end > cursor && (start < cursor || end > blockEnd)) opaqueBlock = true;
-      if (end > blockEnd) break;
+      if (end > cursor && start < cursor) opaqueBlock = true;
+      if (end > blockEnd) {
+        // Preserve links before the opening delimiter without splitting a code span.
+        editableEnd = start;
+        break;
+      }
       region = opaque.exec(source);
     }
-    if (!opaqueBlock) for (const [link, start] of inline) link.offset = cursor + start;
+    if (!opaqueBlock) for (const [link, start] of inline) {
+      if (cursor + start + link.raw.length <= editableEnd) link.offset = cursor + start;
+    }
     if (!opaqueBlock) for (const [raw, group] of byRaw) {
       let at = block.raw.indexOf(raw);
       for (const link of group) {
         if (at < 0) break;
-        link.offset = cursor + at;
+        if (cursor + at + raw.length <= editableEnd) link.offset = cursor + at;
         at = block.raw.indexOf(raw, at + 1);
       }
       if (at >= 0 || group.at(-1)?.offset === undefined) {

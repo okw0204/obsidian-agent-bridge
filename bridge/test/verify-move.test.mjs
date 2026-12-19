@@ -101,6 +101,8 @@ test('Link-like text in code, comments, math, escaped literals, and YAML values 
   const newLink = '[[Archive/Nested/New name]]';
   for (const text of [
     '`[[Notes/Old]]`',
+    '`[[Notes/Old]]\n%%\n%%\nend`',
+    '`[[Notes/Old]]\n$$\n$$\nend`',
     '```markdown\n[[Notes/Old]]\n```',
     '    [[Notes/Old]]',
     '<!-- [[Notes/Old]] -->',

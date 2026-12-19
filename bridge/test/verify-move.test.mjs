@@ -30,11 +30,15 @@ test('A move preserves wikilink aliases, fragments, Markdown titles, and nested 
   verify(oldText, newText, oldMoved, oldMoved.replace('./image.png', 'image.png'));
 });
 
-test('A flat YAML property may follow the moved note without changing the comment', () => {
-  const oldText = '---\nrelated: "[[Notes/Old#^id|label]]" # [[Notes/Old#^id|label]]\n---\n\n[[Future]]';
-  const newText = oldText.replace('Notes/Old', 'Archive/Nested/New name');
-  verify(oldText, newText);
-  assert.throws(() => verify(oldText, newText.replace('# [[Notes/Old', '# [[Archive/Nested/New name')));
+test('Properties and lists must follow the moved note without changing comments', () => {
+  for (const field of ['related: "[[Notes/Old#^id|label]]"', 'related: ["[[Notes/Old#^id|label]]"]',
+    "related:\n  - '[[Notes/Old#^id|label]]'"]) {
+    const oldText = `---\ntags: [a, b]\n${field} # [[Notes/Old#^id|label]]\n---\n\n[[Future]]`;
+    const newText = oldText.replace('Notes/Old', 'Archive/Nested/New name');
+    assert.throws(() => verify(oldText, oldText));
+    verify(oldText, newText);
+    assert.throws(() => verify(oldText, newText.replace('# [[Notes/Old', '# [[Archive/Nested/New name')));
+  }
 });
 
 test('A move can pin a formerly unique shorthand if the new filename introduces ambiguity', () => {
@@ -92,11 +96,16 @@ test('Link-like text in code, comments, math, escaped literals, and YAML values 
     '\\[[Notes/Old]]',
     '---\nrelated: "sample [[Notes/Old]]"\n---',
     '---\nrelated: |\n  [[Notes/Old]]\n---',
-    '---\nexample: "\nrelated: \'[[Notes/Old]]\'\n"\n---',
+    '---\nexample: "\n  related: \'[[Notes/Old]]\'\n  "\n---',
   ]) {
     verify(text, text);
     assert.throws(() => verify(text, text.replace(oldLink, newLink)), text);
   }
+  const malformed = '---\nexample: "\nrelated: \'[[Notes/Old]]\'\n"\n---';
+  assert.throws(() => verify(malformed, malformed));
+  assert.throws(() => verify(malformed, malformed.replace(oldLink, newLink)));
   const both = `${oldLink} \`${oldLink}\``;
+  verify(both, `${newLink} \`${oldLink}\``);
+  verify(`\`${oldLink}\` ${oldLink}`, `\`${oldLink}\` ${newLink}`);
   assert.throws(() => verify(both, both.replace(`\`${oldLink}\``, `\`${newLink}\``)));
 });

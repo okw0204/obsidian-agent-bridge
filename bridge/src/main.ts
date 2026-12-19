@@ -36,8 +36,10 @@ try {
     const publicReader = process.argv[2] === 'public-reader';
     const chatgptWriteEnabled = chatgptWrite === '1';
     const moveEnabled = process.env.BRIDGE_ISOLATED_MOVE ?? '0';
-    if (process.env.BRIDGE_MOVE_VAULT !== undefined || !['0', '1'].includes(moveEnabled) ||
-      (publicReader && moveEnabled === '1')) throw new Error('invalid move configuration');
+    if (!['0', '1'].includes(moveEnabled) || (publicReader && moveEnabled === '1') ||
+      ((museWriteToken !== undefined || chatgptWriteEnabled) && process.env.BRIDGE_MOVE_VAULT !== undefined)) {
+      throw new Error('invalid move configuration');
+    }
     if (publicReader &&
       (!origin?.startsWith('https://') || !redirectUri?.startsWith('https://') ||
         museWriteToken !== undefined || chatgptWriteEnabled || ownerOrigin !== undefined)) {

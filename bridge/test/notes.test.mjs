@@ -20,7 +20,7 @@ test('Public reader rejects missing HTTPS or write credentials before listening,
   execFileSync('git', ['init', '--quiet', '--bare', root]);
   for (const override of [{ BRIDGE_CHATGPT_ORIGIN: 'http://127.0.0.1:8788' },
   { BRIDGE_CHATGPT_WRITE: '1' }, { BRIDGE_MUSE_WRITE_TOKEN: 'c'.repeat(64) },
-  { BRIDGE_ISOLATED_MOVE: '1' }, { BRIDGE_MOVE_VAULT: root }]) {
+  { BRIDGE_ISOLATED_MOVE: '1' }]) {
     const child = spawn(process.execPath, ['dist/main.js', 'public-reader'], {
       timeout: 5000,
       env: {
@@ -113,7 +113,7 @@ function twoPagePdf() {
 }
 
 const museWriteToken = 'local-write-acceptance-token-not-a-secret';
-async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttachments, writable = false, moveVault) {
+async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttachments, writable = false, runMove) {
   const root = await mkdtemp(join(tmpdir(), 'muse-notes-'));
   let server;
   t.after(async () => {
@@ -178,7 +178,7 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
     connectionKey: 'b'.repeat(64), redirectUri: `${baseUrl}/client-callback`
   } : undefined;
   const app = (excluded = []) => createApp({
-    runMove: moveVault === true ? isolatedMove : moveNotes.bind(null, moveVault ?? join(root, 'scratch')),
+    runMove: runMove ?? moveNotes.bind(null, join(root, 'scratch')),
     owner: writable ? { origin: baseUrl, userId: '12345', clientId: 'local-client', clientSecret: 'a'.repeat(40) } : undefined,
     repo, branch, allowedPaths: [livePath, largePath, missingPath, symlinkPath, unlinkedPath, relatedPath, ...extraPaths]
       .filter(path => !excluded.includes(path)), museToken, chatgpt,
@@ -396,8 +396,9 @@ test('Official Obsidian CLI preserves references through REST and Git',
   { skip: !process.env.BRIDGE_TEST_MOVE_VAULT && process.env.BRIDGE_TEST_ISOLATED_MOVE !== '1' }, async t => {
     const to = 'Archive/Renamed.md';
     const shadow = `Other/${livePath}`;
-    const vault = process.env.BRIDGE_TEST_ISOLATED_MOVE === '1' ? true : process.env.BRIDGE_TEST_MOVE_VAULT;
-    const { publish, edit, remoteGit } = await fixture(t, false, [to, shadow], [imagePath], true, vault);
+    const runMove = process.env.BRIDGE_TEST_ISOLATED_MOVE === '1'
+      ? isolatedMove : moveNotes.bind(null, process.env.BRIDGE_TEST_MOVE_VAULT);
+    const { publish, edit, remoteGit } = await fixture(t, false, [to, shadow], [imagePath], true, runMove);
     await publish(shadow, initialText);
     const front = '---\nrelated: "[[Future]]" # [[Future]]\n---\n';
     await publish(livePath, front + '# Title\n本文 ^id\n\n![image](./pixel.png)');
@@ -431,7 +432,7 @@ result.delete(move.path);
 console.log(JSON.stringify([...result]));
 `, { mode: 0o700 });
   process.env.PATH = bin + ':' + previous;
-  const { initialCommit, edit, remoteHead } = await fixture(t, false, [], [], true, true);
+  const { initialCommit, edit, remoteHead } = await fixture(t, false, [], [], true, isolatedMove);
   const result = await edit(initialCommit, [{ op: 'move', path: livePath, to: missingPath }]);
   assert.equal(result.status, 503);
   assert.equal(remoteHead(), initialCommit);
@@ -463,7 +464,7 @@ for (const count of [9, 10]) test(`Move counts ${count} notes including related 
   const to = 'Archive/Moved.md';
   const isolated = process.env.BRIDGE_TEST_ISOLATED_MOVE === '1';
   const { enableMoves, initialCommit, edit, remoteHead, baseUrl, remoteGit } =
-    await fixture(t, false, [...paths, to], undefined, true, isolated || undefined);
+    await fixture(t, false, [...paths, to], undefined, true, isolated ? isolatedMove : undefined);
   if (!isolated) await enableMoves();
   const created = await edit(initialCommit, paths.map(path => ({ op: 'create', path, text: '[[Notes/共有🚲]]' })));
   const commit = created.body.commit;

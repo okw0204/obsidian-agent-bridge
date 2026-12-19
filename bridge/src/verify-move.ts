@@ -1,5 +1,6 @@
 import { posix } from 'node:path';
 import { Marked, type Token } from 'marked';
+import { parseDocument, visit } from 'yaml';
 import { safePath } from './git-notes.js';
 import { UnclearLink, type Move } from './move-links.js';
 
@@ -8,33 +9,45 @@ const wikiLink = /^!?\[\[([^\[\]\r\n]+)\]\]/;
 const punctuation = /^[!-/:-@\[-`{-~]$/;
 const unescape = (path: string) => path.replace(/\\([!-/:-@\[-`{-~])/g, '$1');
 const destinationText = ({ raw, start, end }: Link) => raw.slice(start, end);
-const markdown = new Marked({ extensions: [
-  { name: 'obsidianComment', level: 'inline', start: source => source.indexOf('%%'),
-    tokenizer(source) {
-      const raw = /^%%[\s\S]*?%%/.exec(source)?.[0];
-      if (raw) return { type: 'obsidianComment', raw };
-    } },
-  { name: 'obsidianCommentBlock', level: 'block', start: source => source.indexOf('%%'),
-    tokenizer(source) {
-      const raw = /^ {0,3}%%[\s\S]*?%%[ \t]*(?:\n|$)/.exec(source)?.[0];
-      if (raw) return { type: 'obsidianCommentBlock', raw };
-    } },
-  { name: 'obsidianMath', level: 'inline', start: source => source.indexOf('$'),
-    tokenizer(source) {
-      const raw = /^(?:\$\$[\s\S]+?\$\$|\$[^$\n]+\$)/.exec(source)?.[0];
-      if (raw) return { type: 'obsidianMath', raw };
-    } },
-  { name: 'obsidianMathBlock', level: 'block', start: source => source.indexOf('$$'),
-    tokenizer(source) {
-      const raw = /^ {0,3}\$\$[\s\S]*?\$\$[ \t]*(?:\n|$)/.exec(source)?.[0];
-      if (raw) return { type: 'obsidianMathBlock', raw };
-    } },
-  { name: 'wikilink', level: 'inline', start: source => source.search(/!?\[\[/),
-    tokenizer(source) {
-      const raw = wikiLink.exec(source)?.[0];
-      if (raw) return { type: 'wikilink', raw };
-    } },
-] });
+const markdown = new Marked({
+  extensions: [
+    {
+      name: 'obsidianComment', level: 'inline', start: source => source.indexOf('%%'),
+      tokenizer(source) {
+        const raw = /^%%[\s\S]*?%%/.exec(source)?.[0];
+        if (raw) return { type: 'obsidianComment', raw };
+      }
+    },
+    {
+      name: 'obsidianCommentBlock', level: 'block', start: source => source.indexOf('%%'),
+      tokenizer(source) {
+        const raw = /^ {0,3}%%[\s\S]*?%%[ \t]*(?:\n|$)/.exec(source)?.[0];
+        if (raw) return { type: 'obsidianCommentBlock', raw };
+      }
+    },
+    {
+      name: 'obsidianMath', level: 'inline', start: source => source.indexOf('$'),
+      tokenizer(source) {
+        const raw = /^(?:\$\$[\s\S]+?\$\$|\$[^$\n]+\$)/.exec(source)?.[0];
+        if (raw) return { type: 'obsidianMath', raw };
+      }
+    },
+    {
+      name: 'obsidianMathBlock', level: 'block', start: source => source.indexOf('$$'),
+      tokenizer(source) {
+        const raw = /^ {0,3}\$\$[\s\S]*?\$\$[ \t]*(?:\n|$)/.exec(source)?.[0];
+        if (raw) return { type: 'obsidianMathBlock', raw };
+      }
+    },
+    {
+      name: 'wikilink', level: 'inline', start: source => source.search(/!?\[\[/),
+      tokenizer(source) {
+        const raw = wikiLink.exec(source)?.[0];
+        if (raw) return { type: 'wikilink', raw };
+      }
+    },
+  ]
+});
 
 function wikiDestination(raw: string): Link {
   const path = wikiLink.exec(raw)![1]!.split(/#|\\?\|/, 1)[0]!;
@@ -73,24 +86,21 @@ function destination(token: Token): Link | undefined {
   return { raw, start, end: end ?? i, wiki: false };
 }
 
-// Only grant edit spans in flat YAML whose scalar and comment boundaries are known.
+// Work on scalar source ranges, not deserialized objects: comments, keys and
+// literal blocks must never become edit spans. Do not expand YAML aliases.
 function frontmatterLinks(front: string): Link[] {
+  if (!front.includes('[[')) return [];
+  const doc = parseDocument(front, { schema: 'failsafe' });
+  if (doc.errors.length) throw new Error('Cannot verify Properties');
   const links: Link[] = [];
-  const keys = new Set<string>();
-  let offset = 0;
-  for (const { 0: line } of front.matchAll(/[^\n]*\n/g)) {
-    const field = /^([\w-]+):[ \t]+(?:"([^"\\]*)"|'([^']*)'|([^"'\s#][^#\n]*?))?(?:[ \t]+#.*|[ \t]*)\n$/.exec(line);
-    if (field) {
-      const [, key, double, single, plain] = field;
-      if (keys.has(key!) || (plain !== undefined && /[\[\]{}:>|!&*"']/.test(plain))) return [];
-      keys.add(key!);
-      const raw = double ?? single;
-      if (raw && wikiLink.exec(raw)?.[0] === raw) {
-        links.push({ ...wikiDestination(raw), offset: offset + line.indexOf(raw) });
-      }
-    } else if (!/^[ \t]*(?:#.*)?\n$/.test(line)) return [];
-    offset += line.length;
-  }
+  visit(doc, {
+    Scalar(key, { type, value, range }) {
+      if (key === 'key' || (type !== 'QUOTE_DOUBLE' && type !== 'QUOTE_SINGLE')
+        || typeof value !== 'string' || wikiLink.exec(value)?.[0] !== value) return;
+      if (!range || front.slice(range[0] + 1, range[1] - 1) !== value) throw new Error('Cannot verify escaped link');
+      links.push({ ...wikiDestination(value), offset: range[0] + 1 });
+    },
+  });
   return links;
 }
 
@@ -110,6 +120,17 @@ function noteLinks(text: string) {
   let cursor = body;
   for (const block of markdown.lexer(source)) {
     const byRaw = new Map<string, Link[]>();
+    // Direct inline tokens preserve source order even when code quotes a real link.
+    const direct = new Map<Token, number>();
+    if (block.type === 'paragraph' && block.tokens) {
+      let start = 0;
+      for (const token of block.tokens) {
+        if (!block.raw.startsWith(token.raw, start)) break;
+        direct.set(token, start);
+        start += token.raw.length;
+      }
+    }
+    const inline: [Link, number][] = [];
     let opaqueBlock = false;
     markdown.walkTokens([block], token => {
       if (token.type === 'html' || token.type === 'table') opaqueBlock = true;
@@ -117,6 +138,11 @@ function noteLinks(text: string) {
       if (!link) return;
       links.push(link);
       if (link.raw.includes('\n')) return;
+      const start = direct.get(token);
+      if (start !== undefined) {
+        inline.push([link, start]);
+        return;
+      }
       const group = byRaw.get(link.raw);
       if (group) group.push(link);
       else byRaw.set(link.raw, [link]);
@@ -136,6 +162,7 @@ function noteLinks(text: string) {
       if (end > blockEnd) break;
       region = opaque.next().value;
     }
+    if (!opaqueBlock) for (const [link, start] of inline) link.offset = cursor + start;
     if (!opaqueBlock) for (const [raw, group] of byRaw) {
       let at = block.raw.indexOf(raw);
       for (const link of group) {
@@ -250,13 +277,14 @@ export function verifyMove(notes: ReadonlyMap<string, string>, result: ReadonlyM
       const target = oldTargets.has(from) ? to : oldTargets.values().next().value;
       if (target === undefined ? newTargets.size !== 0 : !newTargets.has(target)) throw unexpected();
       if (!changed) continue;
-      if (target === undefined || old.offset === undefined || next.offset === undefined || old.wiki !== next.wiki) {
-        throw unexpected();
-      }
+      if (target === undefined || old.wiki !== next.wiki) throw unexpected();
+      if (old.offset === undefined || next.offset === undefined) throw new UnclearLink(source, old.raw);
       const still = targets(old, path, after);
       if (target !== to && still.size === 1 && still.has(target)) throw unexpected();
-      edits.push({ old: old.offset + old.start, new: next.offset + next.start,
-        oldLength: old.end - old.start, newLength: next.end - next.start });
+      edits.push({
+        old: old.offset + old.start, new: next.offset + next.start,
+        oldLength: old.end - old.start, newLength: next.end - next.start
+      });
     }
     if (text === updated) continue;
     edits.sort((a, b) => a.old - b.old);

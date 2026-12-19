@@ -78,20 +78,23 @@ systemctl show bridge-api bridge-tunnel -p Id -p ActiveState -p Result -p NResta
 
 この手順は #12 の B 案に基づく書き込み用 Bridge の準備であり、上の読み取り専用構成では実行しない。架空データだけで確認する。新たな公開や実 Vault の接続には別途許可が必要で、隔離環境を準備しても公開経路は変えない。
 
-1. Linux x64 のホストに Docker Engine、`sudo`、`curl`、`jq`、`sha256sum` を用意する。Docker で AppArmor と seccomp が有効であることを `sudo docker info --format '{{json .SecurityOptions}}'` で確認する。
+1. Linux x64 のホストに Docker Engine、`sudo`、`curl`、`jq`、`sha256sum` を用意する。対応する Docker サーバーは `28.1.1` と `29.1.3` に限る。`sudo docker info --format '{{.ServerVersion}} {{json .SecurityOptions}}'` でバージョンと AppArmor・seccomp が有効なことを確認する。
 2. 書き込み用 Bridge 専用の非 root ユーザー `bridge-editor` を用意する。`docker` グループや Docker ソケットへのアクセスを与えない。配置するファイルと親ディレクトリは `bridge-editor` に書き込ませない。
 3. 配備する版のリポジトリのルートで、イメージをビルドし、実際の Docker サーバーのバージョンに対応する seccomp プロファイルとラッパーを配置する。
 
    ```sh
    (
      set -eu
+     tmp=$(mktemp -d)
+     trap 'rm -rf "$tmp"' EXIT
+     profile="$tmp/profile"
      sudo docker build -f deploy/isolated-worker.Dockerfile -t bridge-isolated-worker:1 .
-     profile=$(mktemp)
-     trap 'rm -f "$profile"' EXIT
+     sudo docker image inspect --format '{{.Id}}' bridge-isolated-worker:1 > "$tmp/image"
      docker_version=$(sudo docker version --format '{{.Server.Version}}')
      sh deploy/isolated-worker-seccomp "$docker_version" > "$profile"
      sudo install -d -o root -g root -m 0700 /etc/bridge
      sudo install -o root -g root -m 0644 "$profile" /etc/bridge/isolated-worker-seccomp.json
+     sudo install -o root -g root -m 0644 "$tmp/image" /etc/bridge/isolated-worker.id
      sudo install -d -o root -g root -m 0755 /usr/local/libexec
      sudo install -o root -g root -m 0755 deploy/bridge-isolated-move-root /usr/local/libexec/bridge-isolated-move
      sudo install -o root -g root -m 0755 deploy/bridge-isolated-move /usr/local/bin/bridge-isolated-move
@@ -99,6 +102,8 @@ systemctl show bridge-api bridge-tunnel -p Id -p ActiveState -p Result -p NResta
      sudo install -o root -g root -m 0440 deploy/bridge-isolated-move.sudoers /etc/sudoers.d/bridge-isolated-move
    )
    ```
+
+   ランチャーはタグではなく `/etc/bridge/isolated-worker.id` に記録したイメージ ID を使う。配備記録にはこの ID、Docker のバージョン、`sudo docker run --rm --network none --entrypoint dpkg-query "$(sudo cat /etc/bridge/isolated-worker.id)" -W` で取得したパッケージの版を残す。OS パッケージはビルド時点のものなので、再ビルドで同一のイメージになるとは限らない。更新時は書き込み用 Bridge を停止し、旧イメージと ID を保管してから新しい ID で受け入れをやり直す。
 
 4. `bridge-editor` として、引数なしでラッパーが動くことを確認する。`Moved.md` に元の本文があり、`A.md` のリンクが移動先を指し、`Target.md` が含まれないことを確認する。
 
@@ -115,6 +120,6 @@ systemctl show bridge-api bridge-tunnel -p Id -p ActiveState -p Result -p NResta
 
 ## 移動と改名の復旧
 
-1. 書き込み用 Bridge を停止する。移動が失敗したときはイメージ、seccomp プロファイル、AppArmor、`sudo` の許可を確認する。Docker 更新でプロファイルが合わなくなった場合は、実際のサーバーバージョンで作り直す。権限を広げて再起動しない。調査中も公開読み取りの設定は変えない。
+1. 書き込み用 Bridge を停止する。記録した ID のイメージ、seccomp プロファイル、AppArmor、`sudo` の許可を確認する。Docker を対応版に更新した場合はその版のプロファイルを作り直す。未対応版では移動を無効にし、生成器とランチャーの両方に対応版と検証用のハッシュを追加して受け入れが済むまで再開しない。権限を広げたり、公開読み取りの設定を変えたりしない。
 2. 強制終了などで後始末が完了しなかった場合は、管理者として `sudo docker ps -a --filter label=bridge.isolated-worker=1` を実行する。停止した書き込み用 Bridge の処理に属し、動作中の別の処理が使っていないことを確認してから `sudo docker rm -f <コンテナID>` でそのコンテナだけを削除する。残った作業用コピーを再利用したり、内容をログに出したりしない。`/run/bridge-isolated-move.lock` は処理が終わっていても残るため、復旧時に削除しない。
 3. 移動の隔離を復旧できない場合は、書き込み用 Bridge から `BRIDGE_ISOLATED_MOVE` を外すか `0` にして起動する。復旧した場合も再起動で自動送信はしない。[中断した編集の復旧](../README.md#中断した編集の復旧)に従い、GitHub の履歴と未完了の変更案を照合して、本人の指示があった未反映の変更だけを扱う。

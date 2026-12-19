@@ -41,7 +41,7 @@ Muse は読み書き用キーで `POST /api/notes/edit` に JSON を送る。Cha
 - `replace` には `start` と `end` が必要。操作時点の本文の UTF-8 バイト位置を指定する。開始位置を含み、終了位置は含まない。`start` と `end` が等しければ挿入になる。マルチバイト文字の途中は指定できない。範囲外の Properties・改行・本文は変更しない。
 - `move` は 1 回のリクエストで 1 件だけ指定する。例：`{"op":"move","path":"Notes/旧名.md","to":"Archive/新名.md"}`。移動元と移動先をどちらも許可リストに登録する。既存の移動先は上書きしない。
 
-本運用で移動・改名を使う場合は、[隔離環境の準備](docs/kagoya-reader.md#移動と改名の隔離環境)を済ませ、書き込み用 Bridge にだけ `BRIDGE_ISOLATED_MOVE=1` を設定する。旧設定の `BRIDGE_MOVE_VAULT` が残っていると起動しない。Bridge は `PATH` 上の root 所有の `bridge-isolated-move` を引数なしで呼び、公式 Obsidian CLI は許可済みの作業用コピーだけを使い捨てコンテナで開く。読み取りのために Obsidian は起動しない。移動を有効にしなくても本文の編集は使える。
+本運用で移動・改名を使う場合は、[隔離環境の準備](docs/kagoya-reader.md#移動と改名の隔離環境)を済ませ、書き込み用 Bridge にだけ `BRIDGE_ISOLATED_MOVE=1` を設定する。旧設定の `BRIDGE_MOVE_VAULT` が残っていると書き込み用 Bridge は起動しない。読み取り専用の Bridge は旧設定を無視する。Bridge は `PATH` 上の root 所有の `bridge-isolated-move` を引数なしで呼び、公式 Obsidian CLI は許可済みの作業用コピーだけを使い捨てコンテナで開く。読み取りのために Obsidian は起動しない。移動を有効にしなくても本文の編集は使える。
 
 移動元と移動先は合わせて 1 ノートと数える。許可リスト内でリンクを書き換えたノートも承認判定に含める。`link_confirmation_required` が返ったら未送信なので、`question` を本人に確認し、参照先を明記してから移動をやり直す。除外ノート内のリンクは更新しない。
 

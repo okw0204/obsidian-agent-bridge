@@ -1,4 +1,5 @@
-FROM node:26-bookworm-slim AS build
+ARG NODE_IMAGE=node:26.15.1-bookworm-slim@sha256:e8b483b9045d45bb0d95136eadc43a0f95624b822ca3715df55ad0dfaf300707
+FROM ${NODE_IMAGE} AS build
 WORKDIR /app
 COPY bridge/package.json bridge/package-lock.json bridge/tsconfig.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
@@ -7,7 +8,7 @@ RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
 ADD --checksum=sha256:f77b6dfc8c040214f2febad2b1b9b051b6a838a47b0f4fb90a31cfcb79b8fcec \
     https://github.com/obsidianmd/obsidian-releases/releases/download/v1.15.1/obsidian_1.15.1_amd64.deb /obsidian.deb
 
-FROM node:26-bookworm-slim
+FROM ${NODE_IMAGE}
 RUN --mount=type=bind,from=build,source=/obsidian.deb,target=/obsidian.deb \
     apt-get update && apt-get install -y --no-install-recommends \
         xvfb xauth dbus-x11 libgtk-3-0 libnss3 libasound2 libgbm1 libxss1 fonts-dejavu-core \

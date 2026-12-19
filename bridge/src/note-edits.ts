@@ -11,12 +11,14 @@ import { z } from 'zod';
 import { NoteReadError, type NoteSnapshot } from './git-notes.js';
 import type { isolatedMove } from './isolated-move.js';
 import { UnclearLink } from './move-links.js';
+import { RecoveryError } from './recovery.js';
 
 const exec = promisify(execFile);
 const fields = { path: z.string(), text: z.string().refine(text => text.isWellFormed() && !text.includes('\0')) };
 const offset = z.number().int().nonnegative();
 const revision = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const conflict = '競合の解消';
+const withdrawn = '変更対象の一部を取り下げ';
 const requestId = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 export const editSchema = z.strictObject({
   commit: revision,
@@ -89,7 +91,7 @@ function hasBody(bytes: Buffer) {
   return (closing ? afterOpening.slice(closing.index + closing[0].length) : text).trim().length > 0;
 }
 
-export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<string>, snapshot: (pinned?: string) => Promise<NoteSnapshot>,
+export async function noteEdits(repo: string, branch: string, allowed: ReadonlySet<string>, snapshot: (pinned?: string) => Promise<NoteSnapshot>,
   runMove?: typeof isolatedMove, attachmentPaths: readonly string[] = []) {
   let tail = Promise.resolve();
   const shared = `refs/heads/${branch}`;
@@ -141,7 +143,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     const info = metadata.parse(JSON.parse(message!));
     const paths = await changedPaths(base!, candidate);
     if (info.branch !== branch || !paths.length) throw new Error('変更案と現在の共有設定が一致しません');
-    return { base: base!, info: { ...info, requestId: info.requestId ?? info.id }, paths };
+    return { base: base!, recordedRequestId: info.requestId, info: { ...info, requestId: info.requestId ?? info.id }, paths };
   }
 
   async function history(tip: string) {
@@ -213,7 +215,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
       && (op.op !== 'move' || allowed.has(op.to)));
   }
 
-  async function reconcileJournal() {
+  async function reconcileJournal(checkOnly = false) {
     const raw = await readFile(requestFile).catch(error => {
       if (error.code !== 'ENOENT') throw error;
     });
@@ -235,7 +237,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
     if (!pending || JSON.parse(await local('show', '-s', '--format=%B', pending)).id !== request.id) {
       throw new Error('保存中の変更案と候補が一致しません');
     }
-    await rm(requestFile);
+    if (!checkOnly) await rm(requestFile);
   }
 
   async function inspect(): Promise<QueueState> {
@@ -254,11 +256,17 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
   }
 
   async function visibleDraft(candidate: string) {
-    const { base, info, paths } = await readDraft(candidate);
+    const { base, info, paths, recordedRequestId } = await readDraft(candidate);
     const first = await resolveRef(originalRef(candidate));
+    if (!first && (info.conflicted || info.reasons.includes(conflict) || info.reasons.includes(withdrawn))) {
+      throw new RecoveryError('編集');
+    }
     let original;
     if (first) {
       const draft = await readDraft(first);
+      if (first === candidate || (recordedRequestId && draft.recordedRequestId && recordedRequestId !== draft.recordedRequestId)) {
+        throw new RecoveryError('編集');
+      }
       original = { candidate: first, paths: [...targets(draft.paths, draft.info.merges)] };
     }
     if (!visiblePaths(paths, info.merges) || original?.paths.some(path => !allowed.has(path))) {
@@ -470,7 +478,7 @@ export function noteEdits(repo: string, branch: string, allowed: ReadonlySet<str
         if (![...current].some(path => prior.has(path))) return failure(409, 'proposal_changed');
         if (previous.conflicted || await git('--literal-pathspecs', 'diff-tree', '-r', '--name-only', '-z',
           previous.base, commit, '--', ...prior, ...current)) reasons.add(conflict);
-        if (original.some(path => !current.has(path))) reasons.add('変更対象の一部を取り下げ');
+        if (original.some(path => !current.has(path))) reasons.add(withdrawn);
       }
       // Git lists both paths of the same moved note.
       if (paths.length - (move ? 1 : 0) >= 10) reasons.add('10 ノート以上の変更');
@@ -596,6 +604,31 @@ fi
     const result = await workspace(proposal.base, proposal.source, context => send(context, proposal, expires));
     if (result.status === 200) await finish(candidate, action === 'approve' ? 'approved' : 'automatic');
     return result;
+  }
+
+  // Startup must not contact the remote, clear a journal or finish a push.
+  try {
+    if ((await local('rev-parse', '--is-bare-repository')).trim() !== 'true') throw new RecoveryError('編集');
+    await exec('git', ['fsck', '--no-dangling', '--no-progress'], { cwd: repo, env: gitEnv });
+    const [pending, approved, attempt, published] = await Promise.all(
+      [pendingRef, receiptRef, attemptRef, publishedRef].map(resolveRef)
+    );
+    // finish() records publication before approval and removes the pending ref last.
+    if (pending && pending === approved && published !== pending) throw new RecoveryError('編集');
+    if (pending) await visibleDraft(pending);
+    for (const commit of new Set([approved, attempt, published])) {
+      if (!commit) continue;
+      const { info } = await readDraft(commit);
+      if ((commit === approved || commit === attempt) && !info.reasons.length) throw new RecoveryError('編集');
+      if (commit === published && commit !== pending && info.reasons.length && commit !== approved) {
+        throw new RecoveryError('編集');
+      }
+    }
+    const request = await reconcileJournal(true);
+    if (request === 'damaged') throw new RecoveryError('編集');
+    if (request) await local('cat-file', '-e', `${request.edit.commit}^{commit}`);
+  } catch {
+    throw new RecoveryError('編集');
   }
 
   return {

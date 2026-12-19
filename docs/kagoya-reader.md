@@ -38,6 +38,12 @@ BRIDGE_CHATGPT_REDIRECT_URI=<ChatGPTが指定するHTTPSコールバックURL>
 
 公開 URL は `reader.env` に重複させない。書き込みキーや本人用ページの設定は入れない。`public-reader` は `BRIDGE_ISOLATED_MOVE=1` が設定されていると起動しない。`bridge-api` の `NoNewPrivileges=yes` は変更せず、`sudo` や Docker の権限を追加しない。鍵の生成方法は [README](../README.md) を参照する。
 
+初回または全損からの再構築時だけ、`reader.env` と同じ未使用のパスに OAuth データベースを作成する。既存環境の更新や通常の再起動では実行しない。
+
+```sh
+sudo -Hu bridge-api env BRIDGE_CHATGPT_DATABASE=/home/bridge-api/oauth.sqlite node /opt/obsidian-agent-bridge/bridge/dist/main.js init-chatgpt
+```
+
 リポジトリのルートで次を実行する。
 
 ```sh
@@ -62,7 +68,9 @@ systemctl show bridge-api bridge-tunnel -p Id -p ActiveState -p Result -p NResta
 
 ## 障害から復旧する
 
-意図しない終了時は 10 秒後に再起動する。`NRestarts` の増加や `activating` の繰り返しは異常として調べる。`sudo journalctl -b -u bridge-api -u bridge-tunnel` で停止指示と異常終了を区別し、ログは外部に転載しない。トンネルの切断時はネットワークと固定 URL の重複、`503` なら Git の鍵と対象ブランチを確認する。設定不良や状態破損時は全停止し、原因を直してから再開する。通常復旧で OAuth データベースや鍵を再作成しない。VPS 全損時は GitHub から再取得し、失った鍵を失効・再発行して両 AI を再登録する。
+意図しない終了時は 10 秒後に再起動する。`NRestarts` の増加や `activating` の繰り返しは異常として調べる。`sudo journalctl -b -u bridge-api -u bridge-tunnel` で停止指示と異常終了を区別し、ログは外部に転載しない。トンネルの切断時はネットワークと固定 URL の重複、`503` なら Git の鍵と対象ブランチを確認する。
+
+設定不良や状態破損時は全停止し、[保存状態の復旧](../README.md#保存状態の復旧)に従う。通常復旧で OAuth データベースや鍵を再作成しない。VPS 全損時は同じ手順の「VPS 全損時の再構築」を使う。上の公開前の準備と重なる Git の取得と OAuth の初期化はそれぞれ 1 回だけ実行する。
 
 ## スマホでの受け入れ確認
 

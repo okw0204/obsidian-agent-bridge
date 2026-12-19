@@ -32,7 +32,7 @@ function unsigned(value: unknown): number | undefined {
 // Compare fixed-size values independent of the length of the supplied token.
 const tokenHash = (token: string) => createHash('sha256').update(token).digest();
 
-export function createApp(config: ReadConfig) {
+export async function createApp(config: ReadConfig) {
   const attachmentPaths = config.allowedAttachments === undefined ? [] : config.allowedAttachments;
   const bearerPattern = /^[A-Za-z0-9._~+\/=-]{32,}$/;
   if (!config.repo || !config.branch || !bearerPattern.test(config.museToken)
@@ -49,7 +49,7 @@ export function createApp(config: ReadConfig) {
   const key = tokenHash(config.museToken);
   const writeKey = config.museWriteToken === undefined ? undefined : tokenHash(config.museWriteToken);
   const snapshot = gitNotes(config.repo, config.branch);
-  const edits = noteEdits(config.repo, config.branch, allowed, snapshot, config.runMove, [...attachments]);
+  const edits = await noteEdits(config.repo, config.branch, allowed, snapshot, config.runMove, [...attachments]);
   const app = express();
   app.disable('x-powered-by');
   app.disable('etag');

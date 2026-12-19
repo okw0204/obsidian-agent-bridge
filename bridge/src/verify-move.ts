@@ -19,7 +19,7 @@ const markdown = new Marked({
       }
     },
     {
-      name: 'obsidianCommentBlock', level: 'block', start: source => source.indexOf('%%'),
+      name: 'obsidianCommentBlock', level: 'block',
       tokenizer(source) {
         const raw = /^ {0,3}%%[\s\S]*?%%[ \t]*(?:\n|$)/.exec(source)?.[0];
         if (raw) return { type: 'obsidianCommentBlock', raw };
@@ -33,7 +33,7 @@ const markdown = new Marked({
       }
     },
     {
-      name: 'obsidianMathBlock', level: 'block', start: source => source.indexOf('$$'),
+      name: 'obsidianMathBlock', level: 'block',
       tokenizer(source) {
         const raw = /^ {0,3}\$\$[\s\S]*?\$\$[ \t]*(?:\n|$)/.exec(source)?.[0];
         if (raw) return { type: 'obsidianMathBlock', raw };
@@ -132,12 +132,18 @@ function noteLinks(text: string) {
     }
     const inline: [Link, number][] = [];
     let opaqueBlock = false;
+    let codeMarkers = 0;
+    const escapedCells = block.type === 'table' && block.raw.includes('\\|');
     markdown.walkTokens([block], token => {
-      if (token.type === 'html' || (token.type === 'table' && token.raw.includes('\\|'))) opaqueBlock = true;
+      if (token.type === 'html') opaqueBlock = true;
+      if (region && (token.type === 'code' || token.type === 'codespan')) {
+        codeMarkers += token.raw.match(/%%|\$\$/g)?.length ?? 0;
+      }
       const link = destination(token);
       if (!link) return;
       links.push(link);
-      if (link.raw.includes('\n')) return;
+      // Marked unescapes table pipes; a different cell must not invalidate this link.
+      if (link.raw.includes('\n') || (escapedCells && link.raw.includes('|'))) return;
       const start = direct.get(token);
       if (start !== undefined) {
         inline.push([link, start]);
@@ -157,7 +163,8 @@ function noteLinks(text: string) {
     while (region && body + region.index < blockEnd) {
       const start = body + region.index;
       const end = start + region[0].length;
-      if (block.type === 'code' && start >= cursor) {
+      // Ignore delimiters only when the lexer accounts for every marker as code.
+      if (start >= cursor && codeMarkers && codeMarkers === block.raw.match(/%%|\$\$/g)?.length) {
         opaque.lastIndex = blockEnd - body;
         region = opaque.exec(source);
         break;

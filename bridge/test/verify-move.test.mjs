@@ -29,6 +29,9 @@ test('A move preserves wikilink aliases, fragments, Markdown titles, and nested 
   verify(oldText, newText, oldMoved, oldMoved.replace('./image.png', '../../Notes/image.png'));
   verify(oldText, newText, oldMoved, oldMoved.replace('./image.png', 'image.png'));
   for (const context of ['| Note |\n| --- |\n| [[Notes/Old]] |', '```\n$$\n```\n\n[[Notes/Old]]',
+    '| Text | Note |\n| --- | --- |\n| a \\| b | [[Notes/Old]] |',
+    '`$$` [[Notes/Old]]\n\nBody', '`%%` [[Notes/Old]]\n\nBody',
+    '> ```\n> %%\n> ```\n\n[[Notes/Old]]', '> ```\n> $$\n> ```\n\n[[Notes/Old]]',
     '```\n%%\n```\n\n[[Notes/Old]]', '[link](../Notes/Old%2Emd)']) {
     const next = context.replace('Notes/Old', context.startsWith('[')
       ? 'Archive/Nested/New%20name' : 'Archive/Nested/New name');

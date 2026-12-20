@@ -14,7 +14,7 @@ Node.js 26 と Git が必要。`bridge/` で `npm ci` と `npm run build` を実
 | --- | --- |
 | `BRIDGE_GIT_DIR` | Bridge 専用の bare リポジトリの絶対パス |
 | `BRIDGE_BRANCH` | 共有先のブランチ名。`refs/heads/` は含めない |
-| `BRIDGE_ALLOWED_NOTES` | 許可するノートのリポジトリ相対パスを並べた JSON 配列。例: `["Notes/Example.md"]` |
+| `BRIDGE_ALLOWED_NOTES` | 許可するパスの JSON 配列（例: `["Notes/Example.md"]`）または JSON 文字列 `"all-markdown"`。後者は新規ノートを含むすべての通常の `.md` ファイルを許可する。隠しファイル、隠しフォルダ、シンボリックリンクは除く |
 | `BRIDGE_ALLOWED_ATTACHMENTS` | 許可する添付ファイルのリポジトリ相対パスを並べた JSON 配列。省略すると添付は取得できない |
 | `BRIDGE_MUSE_TOKEN` | Muse の読み取り専用 Bearer キー。`openssl rand -hex 32` などで生成する |
 | `BRIDGE_MUSE_WRITE_TOKEN` | Muse の読み書き用 Bearer キー。別の値を生成する。省略すると Muse は読み取り専用 |
@@ -49,7 +49,7 @@ Muse は読み書き用キーで `POST /api/notes/edit` に JSON を送る。Cha
 
 隔離環境を使う実機テストは、ラッパーを実行できるユーザーで `bridge/` に移動し、`BRIDGE_TEST_ISOLATED_MOVE=1 npm test` を実行する。テストには架空データを使う。`BRIDGE_TEST_MOVE_VAULT` は専用の空 Vault を直接開く開発用テストの設定であり、本運用の隔離を確認するものではない。過去のローカル・VPS での試験も本運用の受け入れには代えない。
 
-同じノートへの複数操作は配列順に適用する。REST のリクエストは 1 MiB まで、1 バッチは 100 操作まで。大きなノートは範囲を読み、置換する部分だけ送る。新規ノートのパスも先に許可リストへ追加する。
+同じノートへの複数操作は配列順に適用する。REST のリクエストは 1 MiB まで、1 バッチは 100 操作まで。大きなノートは範囲を読み、置換する部分だけ送る。パスを個別に指定する場合は、新規ノートのパスも先に許可リストへ追加する。
 
 成功時は共有先で確認した編集の `commit`、変更した `paths`、認証で決まる `source` が返る。編集が履歴に残っていても、確認時に後続の更新で対象ノートが変わっていれば `superseded: true` も返る。この場合は再送せず、共有先を読み直す。`revision_changed` の場合は読み直して編集し直す。
 

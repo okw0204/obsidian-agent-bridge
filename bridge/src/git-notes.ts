@@ -9,6 +9,11 @@ export function safePath(value: unknown): value is string {
     && value.split('/').every(part => part !== '' && !part.startsWith('.'));
 }
 
+export type NotePaths = readonly string[] | 'all-markdown';
+export function markdownPath(path: unknown): path is string {
+  return safePath(path) && /\.md$/i.test(path);
+}
+
 export const MAX_READ_BYTES = 256 * 1024;
 export const MAX_LINK_SOURCE_BYTES = 16 * 1024 * 1024;
 const exec = promisify(execFile);
@@ -25,7 +30,7 @@ export type ByteRange = { offset: number; limit: number; commit?: string };
 
 export interface NoteSnapshot {
   commit: string;
-  entries(paths: readonly string[]): Promise<Map<string, string>>;
+  entries(paths: NotePaths): Promise<Map<string, string>>;
   read(path: string, range?: ByteRange): Promise<{ bytes: Buffer; totalBytes: number }>;
   search(paths: readonly string[], query: string): Promise<Set<string>>;
   readForLinks(oid: string): Promise<{ totalBytes: number; bytes?: Buffer }>;
@@ -104,13 +109,17 @@ export function gitNotes(cwd: string, branch: string) {
   // Only server-pinned proposals and their bases may override the shared revision.
   return async (pinned?: string): Promise<NoteSnapshot> => {
     const commit = pinned ?? await latest();
-    const entries = async (paths: readonly string[]) => {
+    const entries = async (paths: NotePaths) => {
       const found = new Map<string, string>();
       if (paths.length === 0) return found;
-      const stdout = await runGit(['--literal-pathspecs', 'ls-tree', '--full-tree', '-z', commit, '--', ...paths]);
+      const stdout = await runGit(paths === 'all-markdown'
+        ? ['ls-tree', '-rz', '--full-tree', commit]
+        : ['--literal-pathspecs', 'ls-tree', '--full-tree', '-z', commit, '--', ...paths]);
       for (const entry of stdout.split('\0')) {
         const match = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(entry);
-        if (match) found.set(entry.slice(match[0].length), match[1]);
+        if (!match) continue;
+        const path = entry.slice(match[0].length);
+        if (paths !== 'all-markdown' || markdownPath(path)) found.set(path, match[1]);
       }
       return found;
     };

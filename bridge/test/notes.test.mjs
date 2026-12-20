@@ -1479,6 +1479,24 @@ test('Links honor Obsidian shortest paths, comments and explicit attachments', a
   }
 });
 
+test('All Markdown follows new commits without exposing hidden notes, attachments or symlinks', async t => {
+  const { restart, get, getNote, publish, edit } = await fixture(t, false, [], [], true);
+  await restart([], { allowedPaths: 'all-markdown' });
+  const path = 'New/追加.md';
+  await publish('New/.hidden/secret.md', 'automatic needle');
+  await publish('New/data.txt', 'automatic needle');
+  const commit = await publish(path, 'automatic needle');
+  const list = (await get('/api/notes')).body.paths;
+  assert.ok(list.includes(path));
+  for (const excluded of ['New/.hidden/secret.md', 'New/data.txt', symlinkPath]) {
+    assert.ok(!list.includes(excluded));
+    assert.equal((await getNote(excluded)).status, 404);
+  }
+  assert.deepEqual((await get('/api/notes/search', { q: 'automatic needle' })).body.paths, [path]);
+  assert.equal((await edit(commit, [{ op: 'append', path, text: '!' }])).status, 200);
+  assert.equal((await getNote(path)).body.text, 'automatic needle!');
+});
+
 test('Muse lists, searches and follows links without exposing excluded targets', async t => {
   const { get, getNote, initialCommit, publish, disconnectRemote } = await fixture(t);
   const listed = (commit, paths) => ({ status: 200, body: { commit, paths } });

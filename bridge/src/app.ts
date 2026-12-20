@@ -1,7 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import express from 'express';
-import { gitNotes, MAX_LINK_SOURCE_BYTES, MAX_READ_BYTES, NoteReadError, safePath, type ByteRange, type NoteSnapshot } from './git-notes.js';
+import { gitNotes, markdownPath, MAX_LINK_SOURCE_BYTES, MAX_READ_BYTES, NoteReadError, safePath, type ByteRange, type NotePaths, type NoteSnapshot } from './git-notes.js';
 import { mountChatGPT, type ChatGPTConfig } from './chatgpt.js';
 import { relatedPaths } from './note-links.js';
 import { noteEdits } from './note-edits.js';
@@ -13,7 +13,7 @@ import { attachmentType, readAttachmentImage } from './attachments.js';
 export interface ReadConfig {
   repo: string;
   branch: string;
-  allowedPaths: readonly string[];
+  allowedPaths: NotePaths;
   runMove?: typeof isolatedMove;
   allowedAttachments?: readonly string[];
   museToken: string;
@@ -38,18 +38,19 @@ export async function createApp(config: ReadConfig) {
   if (!config.repo || !config.branch || !bearerPattern.test(config.museToken)
     || (config.museWriteToken !== undefined && (!bearerPattern.test(config.museWriteToken)
       || config.museWriteToken === config.museToken || config.museWriteToken === config.chatgpt?.connectionKey))
-    || !Array.isArray(config.allowedPaths) || !config.allowedPaths.every(path => safePath(path) && /\.md$/i.test(path))
+    || (config.allowedPaths !== 'all-markdown' && (!Array.isArray(config.allowedPaths) || !config.allowedPaths.every(markdownPath)))
     || !Array.isArray(attachmentPaths) || !attachmentPaths.every(path => safePath(path) && attachmentType(path))) {
     throw new Error('読み取り設定が不正です');
   }
-  const allowed = new Set(config.allowedPaths);
-  const allowedPaths = [...allowed];
+  const explicit = config.allowedPaths === 'all-markdown' ? undefined : new Set(config.allowedPaths);
+  const allowedPaths = explicit ? [...explicit] : 'all-markdown';
   const attachments = new Set(attachmentPaths);
-  const allowedNote = (path: unknown): path is string => typeof path === 'string' && allowed.has(path);
+  const allowedNote = (path: unknown): path is string => explicit
+    ? typeof path === 'string' && explicit.has(path) : markdownPath(path);
   const key = tokenHash(config.museToken);
   const writeKey = config.museWriteToken === undefined ? undefined : tokenHash(config.museWriteToken);
   const snapshot = gitNotes(config.repo, config.branch);
-  const edits = await noteEdits(config.repo, config.branch, allowed, snapshot, config.runMove, [...attachments]);
+  const edits = await noteEdits(config.repo, config.branch, { has: allowedNote, paths: allowedPaths }, snapshot, config.runMove, [...attachments]);
   const app = express();
   app.disable('x-powered-by');
   app.disable('etag');

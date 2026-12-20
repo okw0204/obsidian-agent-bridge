@@ -1606,12 +1606,12 @@ test('After total loss only shared notes and history return; both clients must r
 
 test('Muse and ChatGPT editing the same revision publish only the first edit', async t => {
   const site = await fixture(t, true, [], undefined, true);
-  const { tokens, tool } = await connectChatGPT(site, true);
+  const { call } = await connectChatGPT(site, true);
   const commit = site.initialCommit;
   const append = text => [{ op: 'append', path: livePath, text }];
   const [muse, chat] = await Promise.all([
     site.edit(commit, append('REST')),
-    tool(tokens.access_token, 'edit_notes', { commit, operations: append('MCP') }),
+    call('edit_notes', { commit, operations: append('MCP') }),
   ]);
   const museWon = muse.status === 200;
   assert.equal(muse.status, museWon ? 200 : 409);
@@ -1656,8 +1656,7 @@ test('Vault acceptance: both APIs find, read and edit the largest note without l
   { skip: process.env.BRIDGE_TEST_VAULT !== '1' }, async t => {
     const site = await vaultFixture(t);
     const { get, getNote, edit, initialCommit, remoteHead, remoteGit } = site;
-    const { tool, tokens, readAttachment } = await connectChatGPT(site, true);
-    const call = (name, args) => tool(tokens.access_token, name, args);
+    const { call, readAttachment } = await connectChatGPT(site, true);
     const path = maximumPath;
     const offset = maximumBytes - tail.length;
     const range = { offset, limit: tail.length, commit: initialCommit };
@@ -1669,9 +1668,19 @@ test('Vault acceptance: both APIs find, read and edit the largest note without l
     }
 
     const q = 'Late Search Needle';
-    for (const [api, search, read] of [
-      ['REST', () => get('/api/notes/search', { q }), () => getNote(path, { range })],
-      ['MCP', () => call('search_notes', { q }), () => call('read_note', { path, ...range })],
+    for (const { api, search, read, attachment } of [
+      {
+        api: 'REST',
+        search: () => get('/api/notes/search', { q }),
+        read: () => getNote(path, { range }),
+        attachment: async args => (await get('/api/attachment', args)).body.data,
+      },
+      {
+        api: 'MCP',
+        search: () => call('search_notes', { q }),
+        read: () => call('read_note', { path, ...range }),
+        attachment: async args => (await readAttachment(args)).content[1].data,
+      },
     ]) {
       const match = await measure(`${api} search`, search);
       assert.deepEqual(match.body.paths.sort(), [largePath, path]);
@@ -1679,10 +1688,7 @@ test('Vault acceptance: both APIs find, read and edit the largest note without l
       assert.equal(note.body.totalBytes, offset + tail.length);
       assert.equal(Buffer.from(note.body.data, 'base64').toString(), tail);
       for (const { args, color } of attachmentCases) {
-        const data = await measure(`${api} ${args.page ? 'PDF' : 'PNG'}`, async () => {
-          if (api === 'REST') return (await get('/api/attachment', args)).body.data;
-          return (await readAttachment(args)).content[1].data;
-        });
+        const data = await measure(`${api} ${args.page ? 'PDF' : 'PNG'}`, () => attachment(args));
         assert.deepEqual(firstRgbPixel(data), color);
       }
     }
@@ -1827,13 +1833,14 @@ async function connectChatGPT({ baseUrl, chatgpt }, write) {
     assert.equal(result.isError, false);
     return result;
   }
-  return { request, resource, discovery, client_id, tokenRequest, tokens, keys, mcp, tool, result, readAttachment };
+  const call = (name, args = {}) => tool(tokens.access_token, name, args);
+  return { request, resource, discovery, client_id, tokenRequest, tokens, keys, mcp, tool, result, readAttachment, call };
 }
 
 for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} with explicitly granted scope and OAuth survives restart and revocation`, async t => {
   const site = await fixture(t, true, [archivedPrivatePath, nestedPath], [imagePath, pdfPath], true);
   const { baseUrl, chatgpt, get, getNote, publish, restart, remoteHead, enableMoves } = site;
-  const { request, resource, discovery, client_id, tokenRequest, tokens, keys, mcp, tool, result, readAttachment } =
+  const { request, resource, discovery, client_id, tokenRequest, tokens, keys, mcp, tool, result, readAttachment, call } =
     await connectChatGPT(site, write);
   assert.deepEqual(await result(tokens.access_token, livePath), (await getNote(livePath)).body);
   const range = { offset: 0, limit: 29 };
@@ -1852,7 +1859,6 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
   }
   assert.deepEqual(await tool(tokens.access_token, 'read_attachment', { path: hiddenImage }),
     { isError: true, body: { error: 'not_found' } });
-  const call = (name, args = {}) => tool(tokens.access_token, name, args);
   const { body: listing } = await call('list_notes');
   assert.deepEqual(listing, (await get('/api/notes')).body);
   assert.equal((await result(tokens.access_token, listing.paths.find(path => path === livePath))).text, initialText);

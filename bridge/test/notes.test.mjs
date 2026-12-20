@@ -78,6 +78,10 @@ const pdfPath = 'Notes/pages.pdf';
 const hiddenImage = 'Notes/private.png';
 const linkedSymlink = 'Notes/alias.png';
 const pdfSymlink = 'Notes/alias.pdf';
+const attachmentCases = [
+  { args: { path: imagePath }, color: [255, 0, 0] },
+  { args: { path: pdfPath, page: 2 }, color: [0, 0, 255] },
+];
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64');
 
 function firstRgbPixel(encoded) {
@@ -336,6 +340,9 @@ if (command === 'move') {
     },
     remoteHead: () => git(remote, 'rev-parse', `refs/heads/${branch}`),
     remoteGit: (...args) => git(remote, ...args),
+    remoteBytes: (commit, path) => execFileSync('git', ['show', `${commit}:${path}`], {
+      cwd: remote, env: gitEnv, maxBuffer: 10 * 1024 * 1024,
+    }),
     serviceGit: (...args) => git(repo, ...args),
     async receivePack(script) {
       const wrapper = join(root, 'receive-pack');
@@ -574,7 +581,7 @@ for (const count of [9, 10]) test(`Move counts ${count} notes including related 
 });
 
 test('Muse publishes an isolated batch and rejects stale, excluded and read-only edits', async t => {
-  const { initialCommit, edit, getNote, remoteHead, remoteGit, publish } = await fixture(t, false, [], undefined, true);
+  const { initialCommit, edit, getNote, remoteHead, remoteGit, remoteBytes, publish } = await fixture(t, false, [], undefined, true);
   const operations = [
     { op: 'create', path: missingPath, text: '# 新規\r\n\\本文\r\n' },
     { op: 'append', path: livePath, text: '追記\n' },
@@ -602,9 +609,7 @@ test('Muse publishes an isolated batch and rejects stale, excluded and read-only
     [largePath, livePath, missingPath].sort());
   assert.equal((await getNote(missingPath)).body.text, operations[0].text);
   assert.equal((await getNote(livePath)).body.text, `${initialText}追記\n`);
-  const actual = execFileSync('git', ['show', `${commit}:${largePath}`], {
-    cwd: remoteGit('rev-parse', '--absolute-git-dir'), maxBuffer: 10 * 1024 * 1024,
-  });
+  const actual = remoteBytes(commit, largePath);
   assert.deepEqual(actual, Buffer.concat([Buffer.from('---\r\nstatus: 新規'), huge.subarray(17)]));
   assert.equal((await edit(commit, [{ op: 'replace', path: livePath, start: 3, end: 3, text: 'no' }])).status, 416);
   assert.partialDeepStrictEqual(await edit(commit, [{ op: 'replace', path: livePath, start: 0, end: Buffer.byteLength(`${initialText}追記\n`), text: '---\nstatus: test\n---\n' }]),
@@ -1599,15 +1604,36 @@ test('After total loss only shared notes and history return; both clients must r
   assert.equal(remoteHead(), commit);
 });
 
+test('Muse and ChatGPT editing the same revision publish only the first edit', async t => {
+  const site = await fixture(t, true, [], undefined, true);
+  const { tokens, tool } = await connectChatGPT(site, true);
+  const commit = site.initialCommit;
+  const append = text => [{ op: 'append', path: livePath, text }];
+  const [muse, chat] = await Promise.all([
+    site.edit(commit, append('REST')),
+    tool(tokens.access_token, 'edit_notes', { commit, operations: append('MCP') }),
+  ]);
+  const museWon = muse.status === 200;
+  assert.equal(muse.status, museWon ? 200 : 409);
+  assert.equal(chat.isError, museWon);
+  const [winner, refused] = museWon ? [muse, chat] : [chat, muse];
+  assert.equal(refused.body.error, 'revision_changed');
+  assert.equal(winner.body.commit, site.remoteHead());
+  assert.equal(site.remoteGit('rev-parse', `${winner.body.commit}^`), commit);
+  assert.equal((await site.getNote(livePath)).body.text, initialText + (museWon ? 'REST' : 'MCP'));
+});
+
+const maximumPath = 'Notes/Maximum.md';
+const maximumBytes = 8.5 * 1024 * 1024;
+
 async function vaultFixture(t) {
   // The shared fixture already has 5 regular notes, 1 PDF and 2 image paths.
   const notes = Array.from({ length: 404 }, (_, i) => `Notes/Entry-${i}.md`);
   const pdfs = Array.from({ length: 20 }, (_, i) => `Notes/Document-${i}.pdf`);
   const images = ['Notes/A.png', 'Notes/B.png', 'Notes/C.png'];
-  const maximum = 'Notes/Maximum.md';
-  const site = await fixture(t, true, [...notes, maximum], [imagePath, pdfPath, ...pdfs, ...images], true, undefined,
+  const site = await fixture(t, true, [...notes, maximumPath], [imagePath, pdfPath, ...pdfs, ...images], true, undefined,
     async work => {
-      await writeFile(join(work, maximum), 'x'.repeat(8.5 * 1024 * 1024 - tail.length) + tail);
+      await writeFile(join(work, maximumPath), 'x'.repeat(maximumBytes - tail.length) + tail);
       for (const name of notes) await writeFile(join(work, name), name.padEnd(20 * 1024, 'x'));
       for (const [i, name] of pdfs.entries()) await writeFile(join(work, name), twoPagePdf(2569 + i));
       for (const name of [...images, hiddenImage]) await writeFile(join(work, name), png);
@@ -1630,10 +1656,10 @@ test('Vault acceptance: both APIs find, read and edit the largest note without l
   { skip: process.env.BRIDGE_TEST_VAULT !== '1' }, async t => {
     const site = await vaultFixture(t);
     const { get, getNote, edit, initialCommit, remoteHead, remoteGit } = site;
-    const { tool, tokens, mcp } = await connectChatGPT(site, true);
+    const { tool, tokens, readAttachment } = await connectChatGPT(site, true);
     const call = (name, args) => tool(tokens.access_token, name, args);
-    const path = 'Notes/Maximum.md';
-    const offset = 8.5 * 1024 * 1024 - tail.length;
+    const path = maximumPath;
+    const offset = maximumBytes - tail.length;
     const range = { offset, limit: tail.length, commit: initialCommit };
     async function measure(label, operation) {
       const start = performance.now();
@@ -1652,13 +1678,12 @@ test('Vault acceptance: both APIs find, read and edit the largest note without l
       const note = await measure(`${api} range`, read);
       assert.equal(note.body.totalBytes, offset + tail.length);
       assert.equal(Buffer.from(note.body.data, 'base64').toString(), tail);
-      for (const args of [{ path: imagePath }, { path: pdfPath, page: 2 }]) {
+      for (const { args, color } of attachmentCases) {
         const data = await measure(`${api} ${args.page ? 'PDF' : 'PNG'}`, async () => {
           if (api === 'REST') return (await get('/api/attachment', args)).body.data;
-          const response = await mcp(tokens.access_token, 'tools/call', { name: 'read_attachment', arguments: args });
-          return (await response.json()).result.content[1].data;
+          return (await readAttachment(args)).content[1].data;
         });
-        assert.deepEqual(firstRgbPixel(data), args.page ? [0, 0, 255] : [255, 0, 0]);
+        assert.deepEqual(firstRgbPixel(data), color);
       }
     }
 
@@ -1672,9 +1697,7 @@ test('Vault acceptance: both APIs find, read and edit the largest note without l
     assert.equal(second.isError, false);
     assert.equal(second.body.commit, remoteHead());
     const expected = Buffer.from('x'.repeat(offset) + '改' + tail.slice(2) + '追記');
-    const actual = execFileSync('git', ['show', `${remoteHead()}:${path}`], {
-      cwd: remoteGit('rev-parse', '--absolute-git-dir'), maxBuffer: 10 * 1024 * 1024,
-    });
+    const actual = site.remoteBytes(remoteHead(), path);
     assert.ok(actual.equals(expected), 'The published note must match byte for byte');
     assert.equal(remoteGit('diff', '--name-only', initialCommit, remoteHead()), path);
 
@@ -1798,13 +1821,19 @@ async function connectChatGPT({ baseUrl, chatgpt }, write) {
     return { isError: result.isError, body: JSON.parse(result.content[0].text) };
   };
   const result = async (token, path, range = {}) => (await tool(token, 'read_note', { path, ...range })).body;
-  return { request, resource, discovery, client_id, tokenRequest, tokens, keys, mcp, tool, result };
+  async function readAttachment(args) {
+    const response = await mcp(tokens.access_token, 'tools/call', { name: 'read_attachment', arguments: args });
+    const { result } = await response.json();
+    assert.equal(result.isError, false);
+    return result;
+  }
+  return { request, resource, discovery, client_id, tokenRequest, tokens, keys, mcp, tool, result, readAttachment };
 }
 
 for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} with explicitly granted scope and OAuth survives restart and revocation`, async t => {
   const site = await fixture(t, true, [archivedPrivatePath, nestedPath], [imagePath, pdfPath], true);
   const { baseUrl, chatgpt, get, getNote, publish, restart, remoteHead, enableMoves } = site;
-  const { request, resource, discovery, client_id, tokenRequest, tokens, keys, mcp, tool, result } =
+  const { request, resource, discovery, client_id, tokenRequest, tokens, keys, mcp, tool, result, readAttachment } =
     await connectChatGPT(site, write);
   assert.deepEqual(await result(tokens.access_token, livePath), (await getNote(livePath)).body);
   const range = { offset: 0, limit: 29 };
@@ -1814,13 +1843,11 @@ for (const write of [false, true]) test(`ChatGPT ${write ? 'edits' : 'reads'} wi
   assert.equal((await getNote(livePath, { token: tokens.access_token })).status, 401);
   const tools = await (await mcp(tokens.access_token, 'tools/list')).json();
   assert.deepEqual(tools.result.tools.map(tool => tool.name), ['read_note', 'list_notes', 'search_notes', 'list_note_links', 'read_attachment', 'read_proposal', ...(write ? ['edit_notes', 'retry_proposal'] : [])]);
-  for (const args of [{ path: imagePath }, { path: pdfPath, page: 2 }]) {
-    const response = await mcp(tokens.access_token, 'tools/call', { name: 'read_attachment', arguments: args });
-    const { result } = await response.json();
+  for (const { args, color } of attachmentCases) {
+    const result = await readAttachment(args);
     const { body: { data, ...meta } } = await get('/api/attachment', args);
-    assert.equal(result.isError, false);
     assert.deepEqual(result.content[1], { type: 'image', mimeType: meta.mimeType, data });
-    assert.deepEqual(firstRgbPixel(result.content[1].data), args.page ? [0, 0, 255] : [255, 0, 0]);
+    assert.deepEqual(firstRgbPixel(result.content[1].data), color);
     assert.deepEqual(JSON.parse(result.content[0].text), meta);
   }
   assert.deepEqual(await tool(tokens.access_token, 'read_attachment', { path: hiddenImage }),

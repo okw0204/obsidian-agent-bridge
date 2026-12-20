@@ -4,6 +4,8 @@ Muse と ChatGPT から、GitHub の指定ブランチにある許可済みの M
 
 KAGOYA VPS で架空 Vault を読み取る場合は、[起動・停止・復旧手順](docs/kagoya-reader.md)を参照する。
 
+更新や実 Vault への移行を決める前に、[テスト Vault での受け入れ結果と実機での確認手順](docs/vault-acceptance.md)を確認する。失敗や未試験の項目があれば本番に適用しない。実 Vault の接続には別途、本人の承認が必要になる。
+
 ## ローカルで起動する
 
 Node.js 26 と Git が必要。`bridge/` で `npm ci` と `npm run build` を実行する。Bridge 専用の bare リポジトリを用意し、`origin` から指定ブランチを取得できるように設定する。

@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import { NoteReadError, type NoteSnapshot } from './git-notes.js';
+import { NoteReadError, type NotePaths, type NoteSnapshot } from './git-notes.js';
 import type { isolatedMove } from './isolated-move.js';
 import { UnclearLink } from './move-links.js';
 import { RecoveryError } from './recovery.js';
@@ -91,7 +91,9 @@ function hasBody(bytes: Buffer) {
   return (closing ? afterOpening.slice(closing.index + closing[0].length) : text).trim().length > 0;
 }
 
-export async function noteEdits(repo: string, branch: string, allowed: ReadonlySet<string>, snapshot: (pinned?: string) => Promise<NoteSnapshot>,
+export async function noteEdits(repo: string, branch: string,
+  allowed: { has(path: string): boolean; paths: NotePaths },
+  snapshot: (pinned?: string) => Promise<NoteSnapshot>,
   runMove?: typeof isolatedMove, attachmentPaths: readonly string[] = []) {
   let tail = Promise.resolve();
   const shared = `refs/heads/${branch}`;
@@ -351,7 +353,7 @@ export async function noteEdits(repo: string, branch: string, allowed: ReadonlyS
       let movedMode: string | undefined;
       let originals: Map<string, string> | undefined;
       if (move && runMove) {
-        const entries = await view.entries([...allowed]);
+        const entries = await view.entries(allowed.paths);
         if (!entries.has(move.path)) return failure(404, 'not_found');
         if (await git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', commit, '--', move.to)) {
           return failure(409, 'note_exists');

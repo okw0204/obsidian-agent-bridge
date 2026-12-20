@@ -96,7 +96,7 @@ function firstRgbPixel(encoded) {
   return [...inflateSync(Buffer.concat(data)).subarray(1, 4)];
 }
 
-function twoPagePdf() {
+function twoPagePdf(paddingKiB = 37 * 1024) {
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
     '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
@@ -107,7 +107,7 @@ function twoPagePdf() {
     }),
   ];
   // Match the size of the largest sampled Vault PDF without rendering thousands of pages.
-  let pdf = `%PDF-1.4\n${`%${' '.repeat(1022)}\n`.repeat(37 * 1024)}`;
+  let pdf = `%PDF-1.4\n${`%${' '.repeat(1022)}\n`.repeat(paddingKiB)}`;
   const offsets = objects.map((object, index) => {
     const offset = pdf.length;
     pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
@@ -162,7 +162,7 @@ test('Startup and revocation never recreate missing or damaged OAuth state', asy
 });
 
 const museWriteToken = 'local-write-acceptance-token-not-a-secret';
-async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttachments, writable = false, runMove) {
+async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttachments, writable = false, runMove, seed) {
   const root = await mkdtemp(join(tmpdir(), 'muse-notes-'));
   let server;
   t.after(async () => {
@@ -209,6 +209,7 @@ async function fixture(t, chatgptEnabled = false, extraPaths = [], allowedAttach
     await symlink('private.png', join(work, linkedSymlink));
     await symlink('pages.pdf', join(work, pdfSymlink));
   }
+  if (seed) await seed(work);
   const initialCommit = commitWork('Publish initial notes');
   // Only the configured branch advances, not the remote's default branch.
   git(work, 'push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`, 'HEAD:refs/heads/main');
@@ -1597,6 +1598,111 @@ test('After total loss only shared notes and history return; both clients must r
   assert.equal((await owner.decide(ticket, 'approve')).status, 403);
   assert.equal(remoteHead(), commit);
 });
+
+async function vaultFixture(t) {
+  // The shared fixture already has 5 regular notes, 1 PDF and 2 image paths.
+  const notes = Array.from({ length: 404 }, (_, i) => `Notes/Entry-${i}.md`);
+  const pdfs = Array.from({ length: 20 }, (_, i) => `Notes/Document-${i}.pdf`);
+  const images = ['Notes/A.png', 'Notes/B.png', 'Notes/C.png'];
+  const maximum = 'Notes/Maximum.md';
+  const site = await fixture(t, true, [...notes, maximum], [imagePath, pdfPath, ...pdfs, ...images], true, undefined,
+    async work => {
+      await writeFile(join(work, maximum), 'x'.repeat(8.5 * 1024 * 1024 - tail.length) + tail);
+      for (const name of notes) await writeFile(join(work, name), name.padEnd(20 * 1024, 'x'));
+      for (const [i, name] of pdfs.entries()) await writeFile(join(work, name), twoPagePdf(2569 + i));
+      for (const name of [...images, hiddenImage]) await writeFile(join(work, name), png);
+      for (let i = 0; i < 75; i++) await writeFile(join(work, `other-${i}.bin`), Buffer.alloc(4096, i));
+    });
+  const files = site.remoteGit('ls-tree', '-rlz', site.initialCommit).split('\0')
+    .filter(line => line.startsWith('100644 '));
+  const sizes = extension => files.filter(line => line.endsWith(extension))
+    .map(line => Number(line.split(/\s+/, 4)[3]));
+  const markdown = sizes('.md');
+  const pdf = sizes('.pdf');
+  assert.deepEqual([markdown.length, pdf.length, sizes('.png').length, sizes('.bin').length], [410, 21, 5, 75]);
+  const mib = sizes('').reduce((total, size) => total + size, 0) / 1024 ** 2;
+  t.diagnostic(`${files.length} regular files, ${mib.toFixed(2)} MiB, max Markdown ${Math.max(...markdown)} B, max PDF ${Math.max(...pdf)} B`);
+  assert.equal((await site.get('/api/notes')).body.paths.length, 409);
+  return site;
+}
+
+test('Vault acceptance: both APIs find, read and edit the largest note without losing other bytes',
+  { skip: process.env.BRIDGE_TEST_VAULT !== '1' }, async t => {
+    const site = await vaultFixture(t);
+    const { get, getNote, edit, initialCommit, remoteHead, remoteGit } = site;
+    const { tool, tokens, mcp } = await connectChatGPT(site, true);
+    const call = (name, args) => tool(tokens.access_token, name, args);
+    const path = 'Notes/Maximum.md';
+    const offset = 8.5 * 1024 * 1024 - tail.length;
+    const range = { offset, limit: tail.length, commit: initialCommit };
+    async function measure(label, operation) {
+      const start = performance.now();
+      const result = await operation();
+      t.diagnostic(`${label}: ${Math.round(performance.now() - start)} ms`);
+      return result;
+    }
+
+    const q = 'Late Search Needle';
+    for (const [api, search, read] of [
+      ['REST', () => get('/api/notes/search', { q }), () => getNote(path, { range })],
+      ['MCP', () => call('search_notes', { q }), () => call('read_note', { path, ...range })],
+    ]) {
+      const match = await measure(`${api} search`, search);
+      assert.deepEqual(match.body.paths.sort(), [largePath, path]);
+      const note = await measure(`${api} range`, read);
+      assert.equal(note.body.totalBytes, offset + tail.length);
+      assert.equal(Buffer.from(note.body.data, 'base64').toString(), tail);
+      for (const args of [{ path: imagePath }, { path: pdfPath, page: 2 }]) {
+        const data = await measure(`${api} ${args.page ? 'PDF' : 'PNG'}`, async () => {
+          if (api === 'REST') return (await get('/api/attachment', args)).body.data;
+          const response = await mcp(tokens.access_token, 'tools/call', { name: 'read_attachment', arguments: args });
+          return (await response.json()).result.content[1].data;
+        });
+        assert.deepEqual(firstRgbPixel(data), args.page ? [0, 0, 255] : [255, 0, 0]);
+      }
+    }
+
+    const replace = { op: 'replace', path, start: offset, end: offset + 2, text: '改' };
+    const first = await measure('REST edit', () => edit(initialCommit, [replace]));
+    assert.equal(first.status, 200);
+    assert.equal(first.body.commit, remoteHead());
+    const second = await measure('MCP edit', () => call('edit_notes', {
+      commit: first.body.commit, operations: [{ op: 'append', path, text: '追記' }],
+    }));
+    assert.equal(second.isError, false);
+    assert.equal(second.body.commit, remoteHead());
+    const expected = Buffer.from('x'.repeat(offset) + '改' + tail.slice(2) + '追記');
+    const actual = execFileSync('git', ['show', `${remoteHead()}:${path}`], {
+      cwd: remoteGit('rev-parse', '--absolute-git-dir'), maxBuffer: 10 * 1024 * 1024,
+    });
+    assert.ok(actual.equals(expected), 'The published note must match byte for byte');
+    assert.equal(remoteGit('diff', '--name-only', initialCommit, remoteHead()), path);
+
+    const published = { offset, limit: 64, commit: second.body.commit };
+    const readRest = token => getNote(path, { range: published, token });
+    const readMcp = () => call('read_note', { path, ...published });
+    function checkPublished({ body }) {
+      assert.equal(body.commit, published.commit);
+      assert.ok(Buffer.from(body.data, 'base64').equals(expected.subarray(offset)));
+    }
+    const start = performance.now();
+    for (let tick = 0; tick <= 5; tick++) {
+      const delay = start + tick * 1000 - performance.now();
+      if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+      checkPublished(await readRest());
+      checkPublished(await readMcp());
+    }
+    t.diagnostic(`6 REST + MCP pairs: ${Math.round(performance.now() - start)} ms`);
+    await measure('restart and REST read', async () => {
+      await site.restart();
+      checkPublished(await readRest());
+    });
+    checkPublished(await readMcp());
+    await measure('rebuild and REST read', async () => {
+      const fresh = await site.rebuild();
+      checkPublished(await readRest(fresh.museToken));
+    });
+  });
 
 async function connectChatGPT({ baseUrl, chatgpt }, write) {
   const resource = `${baseUrl}/mcp`;

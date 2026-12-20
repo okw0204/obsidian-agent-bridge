@@ -1497,6 +1497,23 @@ test('All Markdown follows new commits without exposing hidden notes, attachment
   assert.equal((await getNote(path)).body.text, 'automatic needle!');
 });
 
+test('All Markdown lists and searches a note after more than 1 MiB of attachment entries', async t => {
+  const { restart, get, remoteGit, initialCommit } = await fixture(t);
+  const remote = remoteGit('rev-parse', '--absolute-git-dir');
+  const blob = remoteGit('rev-parse', `${initialCommit}:${livePath}`);
+  const attachments = Array.from({ length: 13_000 }, (_, i) =>
+    `M 100644 ${blob} Attachments/scanned-document-${i}.pdf`);
+  execFileSync('git', ['fast-import', '--quiet'], {
+    cwd: remote,
+    input: [`commit refs/heads/${branch}`, 'committer Test <test@example.invalid> 1700000000 +0000',
+      'data 0', `from ${initialCommit}`, 'deleteall', ...attachments, `M 100644 ${blob} ${livePath}`, '', 'done', ''].join('\n'),
+  });
+  await restart([], { allowedPaths: 'all-markdown' });
+  const expected = { status: 200, body: { commit: remoteGit('rev-parse', branch), paths: [livePath] } };
+  assert.deepEqual(await get('/api/notes'), expected);
+  assert.deepEqual(await get('/api/notes/search', { q: '共有ノート' }), expected);
+});
+
 test('Muse lists, searches and follows links without exposing excluded targets', async t => {
   const { get, getNote, initialCommit, publish, disconnectRemote } = await fixture(t);
   const listed = (commit, paths) => ({ status: 200, body: { commit, paths } });

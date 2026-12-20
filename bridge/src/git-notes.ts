@@ -112,14 +112,30 @@ export function gitNotes(cwd: string, branch: string) {
     const entries = async (paths: NotePaths) => {
       const found = new Map<string, string>();
       if (paths.length === 0) return found;
-      const stdout = await runGit(paths === 'all-markdown'
+      const args = paths === 'all-markdown'
         ? ['ls-tree', '-rz', '--full-tree', commit]
-        : ['--literal-pathspecs', 'ls-tree', '--full-tree', '-z', commit, '--', ...paths]);
-      for (const entry of stdout.split('\0')) {
-        const match = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(entry);
-        if (!match) continue;
-        const path = entry.slice(match[0].length);
-        if (paths !== 'all-markdown' || markdownPath(path)) found.set(path, match[1]);
+        : ['--literal-pathspecs', 'ls-tree', '--full-tree', '-z', commit, '--', ...paths];
+      const child = spawn('git', args, { cwd, env, stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
+      const consume = async () => {
+        let pending = '';
+        for await (const chunk of child.stdout.setEncoding('utf8')) {
+          const records = (pending + chunk).split('\0');
+          pending = records.pop()!;
+          for (const entry of records) {
+            const match = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(entry);
+            if (!match) continue;
+            const path = entry.slice(match[0].length);
+            if (paths !== 'all-markdown' || markdownPath(path)) found.set(path, match[1]);
+          }
+        }
+        if (pending) throw new NoteReadError(503);
+      };
+      try {
+        const [[code]] = await Promise.all([once(child, 'close'), consume()]);
+        if (code !== 0) throw new NoteReadError(503);
+      } catch {
+        child.kill();
+        throw new NoteReadError(503);
       }
       return found;
     };
